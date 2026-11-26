@@ -1,15 +1,17 @@
 """Motor de animação TecSimples (Etapa 10B).
 
 Um vídeo é uma lista de `Scene`. Cada cena tem cenário, atores (papel + semente + pose ao longo
-do tempo + entrada + ações), objetos, etiquetas, enquadramento de câmera e transição de entrada.
-Os quadros são compostos com Pillow e enviados crus ao FFmpeg (stdin), junto com a narração.
+do tempo + entrada + deslocamentos + reações), objetos, etiquetas, câmera, impactos e transição.
+Quadros compostos com Pillow e enviados crus ao FFmpeg (stdin), junto com a narração.
 
-Animações disponíveis
-- entrada de ator: none | walk_left | walk_right | pop
-- ação de ator (lista de (instante 0..1, pose)), boca mexendo quando é o narrador da cena
-- objetos: entrada pop | drop | slide; efeito contínuo none | shake | pulse | float | spin
-- câmera: wide | push_in | close:<índice do ator> | pan
-- transição: cut | slide | flash | zoom
+Animação dos personagens
+- piscar (fase própria por ator), balanço do corpo, troca de pose suave (interpolação);
+- quem está falando gesticula (alterna gestos) e mexe a boca;
+- comemorar = pulinhos; andar pela cena (`moves`) com passos e virada de lado;
+- reações sobre a cabeça automáticas pela expressão/pose (!, ?, suor, raiva, estrelas...) ou
+  explícitas (`emotes`).
+Câmera: wide | push_in | close:<ator> | pan, com tremida nos instantes de `impacts`.
+Transições: cut | slide | flash | zoom.
 """
 
 from __future__ import annotations
@@ -22,7 +24,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from backend.app.render.explainer.characters import POSES, Pose, draw_character, feet_offset, make_look
+from backend.app.render.explainer.characters import (
+    POSES, TALK_GESTURES, Look, Pose, draw_character, feet_offset, head_top_offset, interpolate_pose, make_look,
+)
+from backend.app.render.explainer.effects import EXPRESSION_EMOTE, POSE_EMOTE, emote
 from backend.app.render.explainer.props import PROPS, label_tag
 from backend.app.render.explainer.scenarios import render_scenario
 from backend.app.render.explainer.style import OUTLINE, RED, WHITE, YELLOW, font, text_with_stroke
@@ -31,6 +36,11 @@ W, H, FPS = 1080, 1920, 30
 ACTOR_HEIGHT = 720
 CAPTION_Y = 1560
 HANDLE = "@tecsimples"
+POSE_TWEEN_MS = 220
+GESTURE_MS = 750
+WALK_MS = 650
+EMOTE_MS = 1300
+TALKABLE = {"idle", "explain", "point", "hands_hips"}
 
 
 # ── Especificação ────────────────────────────────────────────────────────────
@@ -39,24 +49,27 @@ HANDLE = "@tecsimples"
 class Actor:
     role: str
     seed: int = 0
-    x: float = 0.3                      # posição horizontal (0..1) dos pés
+    x: float = 0.3
     pose: str = "idle"
-    actions: list[tuple[float, str]] = field(default_factory=list)  # (instante 0..1, pose)
-    enter: str = "none"                 # none | walk_left | walk_right | pop
-    flip: bool = False                  # olhar para a esquerda
-    speaking: bool = False              # boca mexe durante a cena
+    actions: list[tuple[float, str]] = field(default_factory=list)   # (instante 0..1, pose)
+    enter: str = "none"                  # none | walk_left | walk_right | pop
+    flip: bool = False
+    speaking: bool = False
     scale: float = 1.0
+    moves: list[tuple[float, float]] = field(default_factory=list)   # (instante 0..1, novo x)
+    emotes: list[tuple[float, str]] = field(default_factory=list)    # (instante 0..1, reação)
+    auto_emotes: bool = True
 
 
 @dataclass
 class PropItem:
     name: str
     x: float = 0.5
-    y: float = 0.35                     # centro (0..1)
+    y: float = 0.35
     size: int = 220
-    at: float = 0.1                     # instante de entrada (0..1)
-    enter: str = "pop"                  # pop | drop | slide
-    effect: str = "none"                # none | shake | pulse | float | spin
+    at: float = 0.1
+    enter: str = "pop"                   # pop | drop | slide
+    effect: str = "none"                 # none | shake | pulse | float | spin
 
 
 @dataclass
@@ -79,12 +92,13 @@ class Scene:
     variant: int = 0
     camera: str = "wide"
     transition: str = "cut"
+    impacts: list[float] = field(default_factory=list)             # instantes (0..1) de tremida
     follow_card: bool = False
-    duration_ms: int = 0                # preenchido a partir da narração
-    words: list[tuple[str, int, int]] = field(default_factory=list)  # (palavra, início, fim) relativos
+    duration_ms: int = 0
+    words: list[tuple[str, int, int]] = field(default_factory=list)
 
 
-# ── Utilidades de animação ───────────────────────────────────────────────────
+# ── Utilidades ───────────────────────────────────────────────────────────────
 
 def ease_out_back(t: float) -> float:
     t = max(0.0, min(1.0, t))
@@ -95,6 +109,11 @@ def ease_out_back(t: float) -> float:
 def ease_out(t: float) -> float:
     t = max(0.0, min(1.0, t))
     return 1 - (1 - t) ** 3
+
+
+def ease_in_out(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 3 * t * t - 2 * t * t * t
 
 
 def estimate_word_times(text: str, duration_ms: int) -> list[tuple[str, int, int]]:
@@ -112,13 +131,14 @@ def estimate_word_times(text: str, duration_ms: int) -> list[tuple[str, int, int
     return out
 
 
-@lru_cache(maxsize=256)
-def _actor_sprite(role: str, seed: int, pose_key: str, expression: str | None, legs: str | None,
-                  flip: bool, height: int) -> Image.Image:
-    pose = POSES[pose_key]
-    if expression or legs:
-        pose = replace(pose, expression=expression or pose.expression, legs=legs or pose.legs)
-    return draw_character(make_look(role, seed), pose, height=height, flip=flip)
+@lru_cache(maxsize=220)
+def _sprite(look: Look, pose: Pose, flip: bool, height: int, blink: bool) -> Image.Image:
+    return draw_character(look, pose, height=height, flip=flip, blink=blink)
+
+
+@lru_cache(maxsize=64)
+def _look(role: str, seed: int) -> Look:
+    return make_look(role, seed)
 
 
 @lru_cache(maxsize=128)
@@ -136,8 +156,7 @@ def _background(name: str, variant: int) -> tuple[Image.Image, int]:
     return render_scenario(name, variant)
 
 
-def _paste_scaled(frame: Image.Image, sprite: Image.Image, anchor: tuple[float, float],
-                  anchor_in_sprite: tuple[float, float], scale: float = 1.0, angle: float = 0.0) -> None:
+def _paste(frame: Image.Image, sprite: Image.Image, anchor, anchor_in_sprite, scale: float = 1.0, angle: float = 0.0):
     if scale <= 0.01:
         return
     spr = sprite
@@ -150,62 +169,115 @@ def _paste_scaled(frame: Image.Image, sprite: Image.Image, anchor: tuple[float, 
         spr = spr.rotate(angle, resample=Image.BILINEAR, expand=True)
         ax += (spr.width - w0) / 2
         ay += (spr.height - h0) / 2
-    _paste_clipped(frame, spr, int(anchor[0] - ax), int(anchor[1] - ay))
-
-
-def _paste_clipped(frame: Image.Image, spr: Image.Image, x: int, y: int) -> None:
-    """alpha_composite não aceita posição negativa: recorta o sprite antes."""
+    x, y = int(anchor[0] - ax), int(anchor[1] - ay)
     sx, sy = max(0, -x), max(0, -y)
-    if sx >= spr.width or sy >= spr.height:
+    if sx >= spr.width or sy >= spr.height or x >= frame.width or y >= frame.height:
         return
-    part = spr.crop((sx, sy, spr.width, spr.height))
-    dx, dy = max(0, x), max(0, y)
-    if dx >= frame.width or dy >= frame.height:
-        return
-    part = part.crop((0, 0, min(part.width, frame.width - dx), min(part.height, frame.height - dy)))
-    frame.alpha_composite(part, (dx, dy))
+    part = spr.crop((sx, sy, min(spr.width, sx + frame.width - max(0, x)), min(spr.height, sy + frame.height - max(0, y))))
+    frame.alpha_composite(part, (max(0, x), max(0, y)))
 
 
-# ── Composição de uma cena ───────────────────────────────────────────────────
+# ── Atores ───────────────────────────────────────────────────────────────────
 
-def _actor_pose_at(actor: Actor, t: float) -> str:
-    pose = actor.pose
-    for at, p in sorted(actor.actions):
-        if t >= at:
-            pose = p
-    return pose
+def _timeline_pose(actor: Actor, ms: int, scene_ms: int) -> tuple[str, str | None, int]:
+    """(pose atual, pose anterior, ms desde a troca)."""
+    events = sorted((int(t * scene_ms), p) for t, p in actor.actions)
+    cur, prev, since = actor.pose, None, ms
+    for at, p in events:
+        if ms >= at:
+            prev, cur, since = cur, p, ms - at
+    return cur, prev, since
 
 
-def _draw_actor(frame: Image.Image, actor: Actor, idx: int, t: float, ms: int, floor_y: int) -> tuple[float, float]:
+def _position(actor: Actor, ms: int, scene_ms: int) -> tuple[float, bool, int | None]:
+    """(x atual em px, andando?, direção -1/1 ou None)."""
+    x = actor.x * W
+    if actor.enter in ("walk_left", "walk_right") and ms < WALK_MS + 200:
+        start = -260 if actor.enter == "walk_left" else W + 260
+        p = ease_out(ms / (WALK_MS + 200))
+        return start + (x - start) * p, ms < WALK_MS + 100, (1 if actor.enter == "walk_left" else -1)
+    for t, nx in sorted(actor.moves):
+        at = t * scene_ms
+        target = nx * W
+        if ms >= at + WALK_MS:
+            x = target
+        elif ms >= at:
+            p = ease_in_out((ms - at) / WALK_MS)
+            return x + (target - x) * p, True, (1 if target > x else -1)
+    return x, False, None
+
+
+def _actor_state(actor: Actor, idx: int, ms: int, scene_ms: int):
+    """Pose final do quadro + flags de animação."""
+    pose_key, prev_key, since = _timeline_pose(actor, ms, scene_ms)
+    pose = POSES[pose_key]
+    if actor.speaking and pose_key in TALKABLE:
+        # Fala: alterna gestos com transição suave
+        local_ms = ms + idx * 300
+        slot = local_ms // GESTURE_MS
+        g_cur = POSES[TALK_GESTURES[slot % len(TALK_GESTURES)]]
+        g_prev = POSES[TALK_GESTURES[(slot - 1) % len(TALK_GESTURES)]]
+        local = local_ms % GESTURE_MS
+        pose = interpolate_pose(g_prev, g_cur, local / POSE_TWEEN_MS) if local < POSE_TWEEN_MS else g_cur
+    elif prev_key is not None and since < POSE_TWEEN_MS:
+        pose = interpolate_pose(POSES[prev_key], pose, since / POSE_TWEEN_MS)
+    if actor.speaking and (ms // 120) % 2 == 1 and pose.expression not in ("laugh", "surprised"):
+        pose = replace(pose, expression="talk")
+    sway = round(math.sin(ms / 1000 * 2 * math.pi * 0.45 + idx * 2.1) * 2)
+    pose = replace(pose, lean=pose.lean + sway)
+    blink = (ms + idx * 1370) % 3300 < 120
+    return pose_key, pose, since, blink
+
+
+def _draw_actor(frame: Image.Image, actor: Actor, idx: int, ms: int, scene_ms: int, floor_y: int):
     height = int(ACTOR_HEIGHT * actor.scale)
-    target_x = actor.x * W
-    x, y_off, scale = target_x, 0.0, 1.0
-    legs = None
-    enter_dur = 700
-    if actor.enter in ("walk_left", "walk_right") and ms < enter_dur:
-        p = ease_out(ms / enter_dur)
-        start = -250 if actor.enter == "walk_left" else W + 250
-        x = start + (target_x - start) * p
-        legs = "walk" if (ms // 140) % 2 == 0 else "stand"
-        y_off = -abs(math.sin(ms / 140 * math.pi)) * 14
-    elif actor.enter == "pop":
-        scale = ease_out_back(ms / 350)
-    pose_key = _actor_pose_at(actor, t)
-    expression = None
-    if actor.speaking and legs is None:
-        expression = "surprised" if (ms // 110) % 3 == 1 else None
-    # Balanço de "respiração"
-    y_off += math.sin(ms / 1000 * 2 * math.pi * 0.7 + idx * 1.7) * 4
-    sprite = _actor_sprite(actor.role, actor.seed, pose_key, expression, legs, actor.flip, height)
+    look = _look(actor.role, actor.seed)
+    x, walking, direction = _position(actor, ms, scene_ms)
+    pose_key, pose, since, blink = _actor_state(actor, idx, ms, scene_ms)
+    flip = actor.flip
+    y_off, scale = 0.0, 1.0
+    if walking:
+        pose = replace(pose, legs="walk" if (ms // 160) % 2 == 0 else "walk2", lean=0)
+        y_off = -abs(math.sin(ms / 160 * math.pi)) * 12
+        if direction is not None:
+            flip = direction < 0
+    if actor.enter == "pop":
+        scale = ease_out_back(ms / 380)
+    if pose.legs == "jump" and not walking:
+        y_off -= abs(math.sin(ms / 1000 * math.pi * 2.6)) * 38
+    if since < 160 and not walking and pose_key != actor.pose:
+        scale *= 1 + 0.035 * math.sin(since / 160 * math.pi)
+    y_off += math.sin(ms / 1000 * 2 * math.pi * 0.7 + idx * 1.7) * 3
+    sprite = _sprite(look, pose, flip, height, blink)
     fx, fy = feet_offset(sprite)
-    _paste_scaled(frame, sprite, (x, floor_y + y_off), (fx, fy), scale)
-    head_y = floor_y - height * 0.72
-    return x, head_y
+    _paste(frame, sprite, (x, floor_y + y_off), (fx, fy), scale)
+    hx, hy = head_top_offset(sprite, look)
+    head = (x + (hx - fx) * scale, floor_y + y_off + (hy - fy) * scale)
+    return head, pose_key, since
 
 
-def _draw_prop(frame: Image.Image, prop: PropItem, t: float, ms: int, scene_ms: int) -> None:
-    start_ms = prop.at * scene_ms
-    local = ms - start_ms
+def _draw_emotes(frame: Image.Image, actor: Actor, head, pose_key: str, since: int, ms: int, scene_ms: int):
+    shown = []
+    if actor.auto_emotes and since < EMOTE_MS:
+        name = POSE_EMOTE.get(pose_key) or EXPRESSION_EMOTE.get(POSES[pose_key].expression)
+        if name:
+            shown.append((name, since))
+    for t, name in actor.emotes:
+        local = ms - t * scene_ms
+        if 0 <= local < EMOTE_MS:
+            shown.append((name, local))
+    for i, (name, local) in enumerate(shown[:2]):
+        spr = emote(name, 120)
+        s = ease_out_back(local / 300)
+        rise = -local / EMOTE_MS * 40
+        side = 80 if i == 0 else -80
+        _paste(frame, spr, (head[0] + side, head[1] + rise), (spr.width / 2, spr.height), s, math.sin(local / 120) * 6)
+
+
+# ── Objetos, etiquetas, cartão ───────────────────────────────────────────────
+
+def _draw_prop(frame: Image.Image, prop: PropItem, ms: int, scene_ms: int) -> None:
+    local = ms - prop.at * scene_ms
     if local < 0:
         return
     spr = _prop_sprite(prop.name, prop.size)
@@ -214,11 +286,9 @@ def _draw_prop(frame: Image.Image, prop: PropItem, t: float, ms: int, scene_ms: 
     if prop.enter == "pop":
         scale = ease_out_back(local / 350)
     elif prop.enter == "drop":
-        p = ease_out_back(local / 500)
-        cy = -200 + (cy + 200) * p
+        cy = -200 + (cy + 200) * ease_out_back(local / 500)
     elif prop.enter == "slide":
-        p = ease_out(local / 450)
-        cx = W + 200 + (cx - W - 200) * p
+        cx = W + 200 + (cx - W - 200) * ease_out(local / 450)
     if prop.effect == "shake" and local > 350:
         cx += math.sin(local / 30) * 7
         angle = math.sin(local / 45) * 4
@@ -228,7 +298,7 @@ def _draw_prop(frame: Image.Image, prop: PropItem, t: float, ms: int, scene_ms: 
         cy += math.sin(local / 1000 * 2 * math.pi * 0.6) * 14
     elif prop.effect == "spin":
         angle = (local / 1000) * 90
-    _paste_scaled(frame, spr, (cx, cy), (spr.width / 2, spr.height / 2), scale, angle)
+    _paste(frame, spr, (cx, cy), (spr.width / 2, spr.height / 2), scale, angle)
 
 
 def _draw_label(frame: Image.Image, label: LabelItem, ms: int, scene_ms: int) -> None:
@@ -236,16 +306,8 @@ def _draw_label(frame: Image.Image, label: LabelItem, ms: int, scene_ms: int) ->
     if local < 0:
         return
     spr = _label_sprite(label.text, label.size, label.tilt)
-    _paste_scaled(frame, spr, (label.x * W, label.y * H), (spr.width / 2, spr.height / 2), ease_out_back(local / 300))
-
-
-def _follow_card(frame: Image.Image, ms: int, scene_ms: int) -> None:
-    local = ms - 0.15 * scene_ms
-    if local < 0:
-        return
-    s = ease_out_back(local / 400)
-    card = _card_sprite()
-    _paste_scaled(frame, card, (W / 2, 520), (card.width / 2, card.height / 2), s)
+    wobble = math.sin(local / 1000 * 2 * math.pi * 0.8) * 1.5
+    _paste(frame, spr, (label.x * W, label.y * H), (spr.width / 2, spr.height / 2), ease_out_back(local / 300), wobble)
 
 
 @lru_cache(maxsize=1)
@@ -260,33 +322,54 @@ def _card_sprite() -> Image.Image:
     return img.resize((760, 300), Image.LANCZOS)
 
 
-def _apply_camera(frame: Image.Image, camera: str, t: float, focus: list[tuple[float, float]]) -> Image.Image:
+def _follow_card(frame: Image.Image, ms: int, scene_ms: int) -> None:
+    local = ms - 0.15 * scene_ms
+    if local < 0:
+        return
+    card = _card_sprite()
+    pulse = 1 + 0.03 * math.sin(local / 1000 * 2 * math.pi * 1.2) if local > 400 else 1
+    _paste(frame, card, (W / 2, 520), (card.width / 2, card.height / 2), ease_out_back(local / 400) * pulse)
+
+
+# ── Câmera e legenda ─────────────────────────────────────────────────────────
+
+def _apply_camera(frame: Image.Image, scene: Scene, ms: int, heads: list) -> Image.Image:
+    t = ms / max(1, scene.duration_ms)
+    camera = scene.camera
     zoom, cx, cy = 1.0, W / 2, H / 2
     if camera == "push_in":
         zoom = 1.0 + 0.12 * ease_out(t)
         cy = H * 0.55
     elif camera.startswith("close:"):
         idx = int(camera.split(":")[1])
-        if idx < len(focus):
-            fx, fy = focus[idx]
+        if idx < len(heads):
+            hx, hy = heads[idx]
             p = ease_out(min(1.0, t * 3))
             zoom = 1.0 + 0.35 * p
-            cx = W / 2 + (fx - W / 2) * p
-            cy = H / 2 + (fy + 140 - H / 2) * p
+            cx = W / 2 + (hx - W / 2) * p
+            cy = H / 2 + (hy + 300 - H / 2) * p
     elif camera == "pan":
         zoom = 1.12
         cx = W / 2 + (t - 0.5) * 120
         cy = H * 0.52
+    shake_x = shake_y = 0.0
+    for it in scene.impacts:
+        local = ms - it * scene.duration_ms
+        if 0 <= local < 320:
+            amp = 16 * (1 - local / 320)
+            shake_x += math.sin(local / 18) * amp
+            shake_y += math.cos(local / 23) * amp
+            zoom = max(zoom, 1.04)
     if zoom <= 1.001:
         return frame
     cw, ch = W / zoom, H / zoom
-    x0 = min(max(cx - cw / 2, 0), W - cw)
-    y0 = min(max(cy - ch / 2, 0), H - ch)
+    x0 = min(max(cx - cw / 2 + shake_x, 0), W - cw)
+    y0 = min(max(cy - ch / 2 + shake_y, 0), H - ch)
     return frame.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch))).resize((W, H), Image.BILINEAR)
 
 
 def _draw_caption(frame: Image.Image, words: list[tuple[str, int, int]], ms: int) -> None:
-    """Legenda palavra a palavra: grupo de até 3 palavras, a palavra falada em amarelo."""
+    """Legenda palavra a palavra: grupo de até 3 palavras; a palavra falada em amarelo, com "pop"."""
     if not words:
         return
     current = next((i for i, (_, a, b) in enumerate(words) if a <= ms < b), None)
@@ -295,38 +378,39 @@ def _draw_caption(frame: Image.Image, words: list[tuple[str, int, int]], ms: int
     start = (current // 3) * 3
     group = words[start:start + 3]
     d = ImageDraw.Draw(frame)
-    size = 96
-    f = font(size)
+    base = 96
     texts = [w.upper() for w, _, _ in group]
-    widths = [d.textlength(tx, font=f) for tx in texts]
-    space = d.textlength(" ", font=f)
+    pop = ease_out_back(min(1.0, max(0.0, (ms - words[current][1]) / 140)))
+    sizes = [int(base * (1 + 0.12 * pop)) if start + i == current else base for i in range(len(texts))]
+    widths = [d.textlength(tx, font=font(sz)) for tx, sz in zip(texts, sizes)]
+    space = d.textlength(" ", font=font(base))
     total = sum(widths) + space * (len(texts) - 1)
-    if total > W - 80:  # quebra se não couber
-        size = int(size * (W - 80) / total)
-        f = font(size)
-        widths = [d.textlength(tx, font=f) for tx in texts]
-        space = d.textlength(" ", font=f)
-        total = sum(widths) + space * (len(texts) - 1)
+    if total > W - 80:
+        f = (W - 80) / total
+        sizes = [max(20, int(s * f)) for s in sizes]
+        widths = [w * f for w in widths]
+        space *= f
+        total = W - 80
     x = (W - total) / 2
-    for i, (tx, wd) in enumerate(zip(texts, widths)):
+    for i, (tx, wd, sz) in enumerate(zip(texts, widths, sizes)):
         fill = YELLOW if start + i == current else WHITE
-        text_with_stroke(d, (x, CAPTION_Y), tx, size, fill=fill, anchor="lm")
+        text_with_stroke(d, (x, CAPTION_Y), tx, sz, fill=fill, anchor="lm")
         x += wd + space
 
 
 def render_scene_frame(scene: Scene, ms: int) -> Image.Image:
     bg, floor_y = _background(scene.scenario, scene.variant)
     frame = bg.copy()
-    t = ms / max(1, scene.duration_ms)
     for prop in scene.props:
-        if prop.y > 0.55:  # objetos "no chão" ficam atrás dos atores
-            _draw_prop(frame, prop, t, ms, scene.duration_ms)
-    focus = [_draw_actor(frame, a, i, t, ms, floor_y) for i, a in enumerate(scene.actors)]
+        if prop.y > 0.55:
+            _draw_prop(frame, prop, ms, scene.duration_ms)
+    states = [_draw_actor(frame, a, i, ms, scene.duration_ms, floor_y) for i, a in enumerate(scene.actors)]
     for prop in scene.props:
         if prop.y <= 0.55:
-            _draw_prop(frame, prop, t, ms, scene.duration_ms)
-    frame = _apply_camera(frame, scene.camera, t, focus)
-    # Etiquetas e cartão ficam fora da câmera: sempre inteiros e legíveis
+            _draw_prop(frame, prop, ms, scene.duration_ms)
+    for actor, (head, pose_key, since) in zip(scene.actors, states):
+        _draw_emotes(frame, actor, head, pose_key, since, ms, scene.duration_ms)
+    frame = _apply_camera(frame, scene, ms, [s[0] for s in states])
     for label in scene.labels:
         _draw_label(frame, label, ms, scene.duration_ms)
     if scene.follow_card:
@@ -345,8 +429,7 @@ def _transition(prev: Image.Image, cur: Image.Image, kind: str, p: float) -> Ima
         out.paste(cur, (int(W - W * e), 0))
         return out
     if kind == "flash":
-        white = Image.new("RGBA", (W, H), (255, 255, 255, 255))
-        return Image.blend(white, cur, min(1.0, p * 1.2))
+        return Image.blend(Image.new("RGBA", (W, H), (255, 255, 255, 255)), cur, min(1.0, p * 1.2))
     if kind == "zoom":
         z = 1 + 0.35 * p
         cw, ch = W / z, H / z

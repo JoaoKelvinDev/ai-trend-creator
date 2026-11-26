@@ -21,7 +21,7 @@ from backend.app.core.config import get_settings  # noqa: E402
 from backend.app.providers.factory import get_provider_factory  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from explainer_demo import STORIES  # noqa: E402
+from explainer_stories import STORIES  # noqa: E402
 
 DEMOS = {
     "golpe": dict(
