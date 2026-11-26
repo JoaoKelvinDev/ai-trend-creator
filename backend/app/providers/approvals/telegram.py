@@ -1,5 +1,6 @@
 """Provedor de aprovação via Telegram Bot (long polling)."""
 
+import html
 import asyncio
 import logging
 import time
@@ -164,11 +165,25 @@ class TelegramApprovalProvider(ApprovalProvider):
         status_emoji = "✅" if action == "approve" else "❌"
         status_text = "APROVADO" if action == "approve" else "REJEITADO"
 
-        await callback.message.edit_text(
-            f"{callback.message.html_text}\n\n{status_emoji} <b>{status_text}</b> por {callback.from_user.full_name}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=None,
-        )
+        # A decisão já está gravada; a edição é só confirmação visual e não pode derrubar o fluxo.
+        stamp = f"\n\n{status_emoji} <b>{status_text}</b> por {html.escape(callback.from_user.full_name)}"
+        try:
+            if callback.message.video or callback.message.caption is not None:
+                # Mensagem de vídeo tem legenda (caption), não texto; limite de 1024 caracteres.
+                base = callback.message.html_text or ""
+                await callback.message.edit_caption(
+                    caption=(base[: 1024 - len(stamp)] + stamp), parse_mode=ParseMode.HTML, reply_markup=None,
+                )
+            else:
+                await callback.message.edit_text(
+                    f"{callback.message.html_text}{stamp}", parse_mode=ParseMode.HTML, reply_markup=None,
+                )
+        except Exception as exc:
+            logger.warning("Não foi possível editar a mensagem de aprovação", extra={"error": str(exc)})
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
         await callback.answer(f"{status_emoji} {status_text}")
 
         logger.info("Decisão Telegram", extra={

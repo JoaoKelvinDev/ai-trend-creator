@@ -1,4 +1,8 @@
-"""Gera a folha de personagens/objetos TecSimples para aprovação visual (data/previews/)."""
+"""Folhas de aprovação visual TecSimples (data/previews/tecsimples/).
+
+- elenco.png: cada papel em 3 variações (sementes diferentes) e poses
+- cenarios.png: os cenários com dois personagens em cena, como quadros de vídeo
+"""
 
 import sys
 from pathlib import Path
@@ -7,76 +11,83 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PIL import Image, ImageDraw  # noqa: E402
 
-from backend.app.render.explainer.characters import CHARACTERS, draw_character  # noqa: E402
+from backend.app.render.explainer.characters import ROLES, draw_character, feet_offset  # noqa: E402
 from backend.app.render.explainer.props import PROPS, label_tag  # noqa: E402
-from backend.app.render.explainer.style import (  # noqa: E402
-    PALETTES, WHITE, YELLOW, background, floor_shadow, font, text_with_stroke,
-)
+from backend.app.render.explainer.scenarios import SCENARIOS, render_scenario  # noqa: E402
+from backend.app.render.explainer.style import PALETTES, YELLOW, background, font, text_with_stroke  # noqa: E402
 
 OUT = Path("data/previews/tecsimples")
 OUT.mkdir(parents=True, exist_ok=True)
 
+POSE_CYCLE = ["idle", "wave", "point", "think", "worried", "cheer", "sneaky", "surprised",
+              "explain", "angry", "shrug", "walk", "sad", "typing", "point_up"]
 
-def sheet(palette_name: str) -> Image.Image:
-    pal = PALETTES[palette_name]
-    W, H = 2400, 1500
-    img = background(W, H, pal)
+
+def place(img, ch, x, floor_y):
+    fx, fy = feet_offset(ch)
+    img.alpha_composite(ch, (int(x - fx), int(floor_y - fy)))
+
+
+def cast_sheet() -> Image.Image:
+    cols, rows = len(ROLES), 3
+    cw, rh = 300, 520
+    img = background(cols * cw, rows * rh + 120, PALETTES["roxo"])
     d = ImageDraw.Draw(img)
-    text_with_stroke(d, (W // 2, 60), f"TecSimples — personagens (fundo: {palette_name})", 52)
-
-    poses = {"hacker": "sneaky", "policial": "point", "dev": "wave", "usuario": "worried",
-             "usuaria": "think", "chefe": "shrug", "robo": "cheer"}
-    x = 180
-    for name in CHARACTERS:
-        floor_shadow(img, x, 620, 260, 50, pal)
-        ch = draw_character(name, poses[name], height=470)
-        img.alpha_composite(ch, (x - ch.width // 2, 620 - ch.height + 12))
-        text_with_stroke(d, (x, 680), name.upper(), 34, weight="ExtraBold")
-        x += 340
-
-    x, y = 120, 820
-    for name, fn in PROPS.items():
-        p = fn(150)
-        img.alpha_composite(p, (x - p.width // 2, y))
-        text_with_stroke(d, (x, y + 175), name.replace("_", " "), 22, weight="SemiBold", stroke_width=3)
-        x += 240
-        if x > W - 80:
-            x, y = 120, y + 230
-
-    tag = label_tag("ADMIN")
-    img.alpha_composite(tag, (W - 520, 1270))
-    text_with_stroke(d, (300, 1360), "COMO", 86, anchor="lm")
-    w_como = d.textlength("COMO ", font=font(86))
-    text_with_stroke(d, (300 + w_como, 1360), "ADMINISTRADOR.", 86, fill=YELLOW, anchor="lm")
+    text_with_stroke(d, (img.width // 2, 60), "TecSimples — elenco (cada papel, 3 variações)", 48)
+    for col, role in enumerate(ROLES):
+        for row in range(rows):
+            pose = POSE_CYCLE[(col * 3 + row) % len(POSE_CYCLE)]
+            ch = draw_character(role, pose, height=380, seed=row + 1)
+            place(img, ch, col * cw + cw // 2, 120 + row * rh + 430)
+        text_with_stroke(d, (col * cw + cw // 2, 120 + rows * rh - 40), role.upper(), 30, weight="ExtraBold")
     return img
 
 
-def frame_mock(palette_name: str) -> Image.Image:
-    """Um quadro 1080x1920 como ficaria no vídeo."""
-    pal = PALETTES[palette_name]
-    img = background(1080, 1920, pal)
+def scenario_frame(name: str, variant: int, roles, poses, caption) -> Image.Image:
+    bg, floor_y = render_scenario(name, variant)
+    img = bg.copy()
     d = ImageDraw.Draw(img)
-    text_with_stroke(d, (540, 120), "@tecsimples", 40, weight="ExtraBold", stroke_width=4)
-    floor_shadow(img, 540, 1180, 820, 130, pal)
-    hacker = draw_character("hacker", "sneaky", height=600)
-    img.alpha_composite(hacker, (150, 1180 - hacker.height + 15))
-    srv = PROPS["servidor"](420)
-    img.alpha_composite(srv, (560, 1180 - srv.height + 30))
-    lk = PROPS["cadeado_aberto"](200)
-    img.alpha_composite(lk, (680, 420))
-    tag = label_tag("SENHA", size=60)
-    img.alpha_composite(tag, (140, 430))
-    text_with_stroke(d, (540, 1450), "ROUBOU A", 104)
-    text_with_stroke(d, (540, 1580), "SENHA.", 104, fill=YELLOW)
+    for i, (role, pose) in enumerate(zip(roles, poses)):
+        ch = draw_character(role, pose, height=560, seed=variant * 7 + i, flip=(i == 1))
+        place(img, ch, 300 + i * 480, floor_y)
+    text_with_stroke(d, (540, 110), "@tecsimples", 40, weight="ExtraBold", stroke_width=4)
+    words = caption.split()
+    f = font(100)
+    total = d.textlength(" ".join(words), font=f)
+    x = 540 - total / 2
+    for i, w in enumerate(words):
+        fill = YELLOW if i == len(words) - 1 else (255, 255, 255, 255)
+        text_with_stroke(d, (x, 1560), w, 100, fill=fill, anchor="lm")
+        x += d.textlength(w + " ", font=f)
     return img
+
+
+SCENES = [
+    ("escritorio", ["chefe", "dev"], ["shrug", "explain"], "EXPLICA DE NOVO?"),
+    ("sala", ["idoso", "golpista"], ["worried", "sneaky"], "LIGAÇÃO DO BANCO"),
+    ("quarto_gamer", ["estudante", "hacker"], ["surprised", "typing"], "CONTA ROUBADA"),
+    ("cidade", ["usuario", "robo"], ["walk", "wave"], "A IA CHEGOU"),
+    ("banco", ["atendente", "usuario"], ["explain", "think"], "PIX AGENDADO"),
+    ("data_center", ["especialista", "hacker"], ["point", "sneaky"], "O SERVIDOR CAIU"),
+    ("escola", ["dev", "estudante"], ["point_up", "think"], "SENHA FORTE"),
+    ("loja", ["golpista", "usuario"], ["sneaky", "surprised"], "PROMOÇÃO FALSA"),
+    ("delegacia", ["detetive", "policial"], ["think", "point"], "A PISTA"),
+    ("cafe", ["usuario", "hacker"], ["typing", "sneaky"], "WI-FI GRÁTIS?"),
+    ("estudio", ["robo", "dev"], ["cheer", "wave"], "ENTENDEU?"),
+]
 
 
 if __name__ == "__main__":
-    for name in PALETTES:
-        sheet(name).convert("RGB").save(OUT / f"folha_{name}.png")
-    mocks = [frame_mock(n).resize((540, 960)) for n in PALETTES]
-    row = Image.new("RGB", (540 * len(mocks) + 20 * (len(mocks) - 1), 960), (0, 0, 0))
-    for i, m in enumerate(mocks):
-        row.paste(m.convert("RGB"), (i * 560, 0))
-    row.save(OUT / "quadros_paletas.png")
+    cast_sheet().convert("RGB").save(OUT / "elenco.png")
+    frames = [scenario_frame(n, v, r, p, c).resize((360, 640)) for v, (n, r, p, c) in enumerate(SCENES, start=1)]
+    cols = 6
+    rows = (len(frames) + cols - 1) // cols
+    grid = Image.new("RGB", (cols * 370, rows * 650), (0, 0, 0))
+    for i, f in enumerate(frames):
+        grid.paste(f.convert("RGB"), ((i % cols) * 370, (i // cols) * 650))
+    grid.save(OUT / "cenarios.png")
+    big = scenario_frame(*SCENES[1][:1], 1, SCENES[1][1], SCENES[1][2], SCENES[1][3])
+    tag = label_tag("GOLPE", size=64)
+    big.alpha_composite(tag, (620, 420))
+    big.convert("RGB").save(OUT / "quadro_exemplo.png")
     print("ok", OUT)
