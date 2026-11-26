@@ -2,10 +2,10 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional, Union, Any
+from typing import Annotated, List, Optional, Union, Any
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     YOUTUBE_API_KEY: str = Field(default="", description="Chave da YouTube Data API")
 
     RSS_ENABLED: bool = Field(default=True, description="Habilitar feeds RSS")
-    RSS_ALLOWED_FEEDS: List[str] = Field(default=[], description="URLs RSS permitidas")
+    RSS_ALLOWED_FEEDS: Annotated[List[str], NoDecode] = Field(default=[], description="URLs RSS permitidas")
 
     MANUAL_IMPORT_ENABLED: bool = Field(default=True, description="Habilitar importação manual")
 
@@ -113,7 +113,11 @@ class Settings(BaseSettings):
     @classmethod
     def parse_rss_feeds(cls, v: Union[str, List[str]]) -> List[str]:
         if isinstance(v, str):
-            return [feed.strip() for feed in v.split(",") if feed.strip()]
+            cleaned = v.strip()
+            if cleaned.startswith("["):
+                import json
+                return [str(feed).strip() for feed in json.loads(cleaned) if str(feed).strip()]
+            return [feed.strip() for feed in cleaned.split(",") if feed.strip()]
         return v
 
     @field_validator("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS", mode="before")

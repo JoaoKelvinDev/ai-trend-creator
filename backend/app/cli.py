@@ -142,7 +142,7 @@ def discovery_run(source: str, limit: int):
                     for k, v in result.source_calls.items():
                         total_calls[k] = total_calls.get(k, 0) + v
                 except Exception as e:
-                    all_errors.append(f"{provider.provider_name}: {e}")
+                    all_errors.append(f"{getattr(provider, 'provider_name', type(provider).__name__)}: {e}")
 
             # Persistir trends
             new_count = 0

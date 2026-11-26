@@ -353,6 +353,9 @@ class VideoProject(Base, UUIDMixin, TimestampMixin):
     video_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # SHA256
     quality_passed: Mapped[bool | None] = mapped_column(nullable=True)
     quality_report_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    # Assets derivados (sem FK para evitar ciclo com media_assets.owner_project_id)
+    audio_asset_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    subtitle_asset_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # Optimistic lock
 
     # Relationships

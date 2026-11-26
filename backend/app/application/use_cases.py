@@ -152,10 +152,10 @@ async def _run_discovery_async() -> DiscoveryResult:
                 total_calls[k] = total_calls.get(k, 0) + v
         except Exception as e:
             logger.error("Erro no provedor de descoberta", extra={
-                "provider": provider.provider_name,
+                "provider": getattr(provider, "provider_name", type(provider).__name__),
                 "error": str(e),
             })
-            all_errors.append(f"{provider.provider_name}: {e}")
+            all_errors.append(f"{getattr(provider, 'provider_name', type(provider).__name__)}: {e}")
 
     # Persistir trends (deduplicação simples por canonical_key)
     new_count = 0
@@ -784,7 +784,7 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
 
             if key_claims:
                 # Dividir duração total entre as claims
-                total_duration = script_model.duration_estimate_s * 1000
+                total_duration = int(round(script_model.duration_estimate_s * 1000))
                 per_segment = total_duration // max(1, len(key_claims))
                 for i, claim in enumerate(key_claims):
                     narration_segments.append({
@@ -794,7 +794,7 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
             else:
                 narration_segments.append({
                     "text": script_model.script_text[:500],
-                    "duration_ms": script_model.duration_estimate_s * 1000,
+                    "duration_ms": int(round(script_model.duration_estimate_s * 1000)),
                 })
 
             # Gerar legendas
@@ -1176,11 +1176,17 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
             title = outline.get("hook", "Vídeo")[:150]
 
         # Buscar nicho do cluster
-        if project.candidate and project.candidate.cluster:
-            cluster = project.candidate.cluster
+        # Busca explícita: lazy load de relacionamentos não funciona em sessão async
+        candidate = await db.get(ContentCandidate, project.candidate_id) if project.candidate_id else None
+        cluster = await db.get(TrendCluster, candidate.cluster_id) if candidate and candidate.cluster_id else None
+        if cluster:
             sources_summary = f"Cluster: {cluster.title}"
-            if cluster.niche:
-                niche = cluster.niche.slug
+            niche_id = getattr(cluster, "niche_id", None)
+            if niche_id:
+                from backend.app.db.models import Niche
+                niche_model = await db.get(Niche, niche_id)
+                if niche_model:
+                    niche = niche_model.slug
 
         if not project.video_hash or project.quality_passed is not True:
             raise ValueError("Somente vídeos que passaram no QA podem ser enviados para aprovação")

@@ -119,6 +119,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     def _ms_to_srt_time(self, ms: int) -> str:
         """Convert milliseconds to SRT time format (HH:MM:SS,mmm)."""
+        ms = int(round(ms))
         hours = ms // 3_600_000
         minutes = (ms % 3_600_000) // 60_000
         seconds = (ms % 60_000) // 1000
@@ -127,6 +128,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     def _ms_to_ass_time(self, ms: int) -> str:
         """Convert milliseconds to ASS time format (H:MM:SS.cc)."""
+        ms = int(round(ms))
         hours = ms // 3_600_000
         minutes = (ms % 3_600_000) // 60_000
         seconds = (ms % 60_000) // 1000

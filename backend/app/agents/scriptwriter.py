@@ -59,6 +59,11 @@ FORMATO DE SAÍDA (JSON):
 }"""
 
 
+# Fala do Piper pt-BR medida em ~2.5 palavras/s; 45 palavras ≈ 18s (mínimo do QA é 15s).
+WORDS_PER_SECOND = 2.5
+MIN_NARRATION_WORDS = 45
+
+
 class ScriptwriterLLMOutput(BaseModel):
     """Schema para saída estruturada do LLM no Scriptwriter."""
     narration_segments: list[dict[str, Any]] = Field(min_length=1, description="Segmentos de narração")
@@ -98,6 +103,33 @@ class Scriptwriter:
                 context=context,
                 temperature=0.4,  # Equilíbrio criatividade/precisão
             )
+
+            # LLMs pequenos tendem a escrever narração curta demais (< 15s após TTS).
+            words = self._count_narration_words(result)
+            if words < MIN_NARRATION_WORDS:
+                logger.warning("Roteiro curto demais; solicitando nova versão", extra={
+                    "words": words, "min_words": MIN_NARRATION_WORDS,
+                })
+                retry_context = {
+                    **context,
+                    "previous_attempt_too_short": {
+                        "words": words,
+                        "min_words_required": MIN_NARRATION_WORDS,
+                        "instruction": (
+                            f"A narração anterior tinha só {words} palavras. Escreva no mínimo "
+                            f"{MIN_NARRATION_WORDS} palavras de narração somando todos os segmentos."
+                        ),
+                    },
+                }
+                result = await self._llm.generate_structured(
+                    schema=ScriptwriterLLMOutput,
+                    prompt=SCRIPTWRITER_PROMPT_V1,
+                    context=retry_context,
+                    temperature=0.5,
+                )
+                words = self._count_narration_words(result)
+                if words < MIN_NARRATION_WORDS:
+                    raise ValueError(f"Narração curta demais após nova tentativa: {words} palavras")
 
             # Construir ScriptV1
             return self._build_script(plan, result)
@@ -164,8 +196,15 @@ class Scriptwriter:
             caption=data["caption"],
             hashtags=data["hashtags"],
             claim_sources=claim_sources,
-            duration_estimate_seconds=data["duration_estimate_seconds"],
+            # Estimativa pelo texto real (o valor declarado pelo LLM não é confiável)
+            duration_estimate_seconds=max(
+                1.0, sum(len(seg.text.split()) for seg in narration_segments) / WORDS_PER_SECOND
+            ),
         )
+
+    @staticmethod
+    def _count_narration_words(llm_result: ScriptwriterLLMOutput) -> int:
+        return sum(len(str(seg.get("text", "")).split()) for seg in llm_result.narration_segments)
 
     def _fallback_script(self, plan: ContentPlanV1) -> ScriptV1:
         """Roteiro determinístico quando LLM falha."""
@@ -174,6 +213,17 @@ class Scriptwriter:
         for i, claim in enumerate(plan.key_claims[:3]):
             narration_text += f" Ponto {i+1}: {claim}. "
         narration_text += " Compartilhe se achou útil!"
+
+        # Completar até o mínimo com frases neutras (sem inventar fatos novos)
+        if len(narration_text.split()) < MIN_NARRATION_WORDS:
+            recap = "; ".join(plan.key_claims[:3])
+            narration_text += f" Recapitulando os pontos principais: {recap}."
+        if len(narration_text.split()) < MIN_NARRATION_WORDS:
+            narration_text += (
+                " Esse assunto ainda está em desenvolvimento, então vale acompanhar as fontes "
+                "oficiais. Comente o que você acha e siga o perfil para não perder as próximas "
+                "novidades sobre este tema."
+            )
 
         # Estimar duração: ~150 palavras/minuto = 2.5 palavras/seg
         words = len(narration_text.split())
@@ -220,7 +270,8 @@ class Scriptwriter:
                 confidence=0.7 if evidence_ref else 0.3,
             ))
 
-        hashtags = plan.hashtags + [f"#{plan.niche.value}"] if f"#{plan.niche.value}" not in plan.hashtags else plan.hashtags
+        niche_tag = f"#{getattr(plan.niche, 'value', plan.niche)}"
+        hashtags = plan.hashtags if niche_tag in plan.hashtags else plan.hashtags + [niche_tag]
 
         return ScriptV1(
             trace_id=uuid4(),

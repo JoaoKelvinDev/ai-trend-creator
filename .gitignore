@@ -63,9 +63,11 @@ coverage.xml
 *.whl
 
 # Migrations
-migrations/
+migrations/*
 !migrations/env.py
 !migrations/script.py.mako
+!migrations/versions/
+migrations/versions/*
 !migrations/versions/*.py
 
 # Build artifacts
