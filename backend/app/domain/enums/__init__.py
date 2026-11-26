@@ -72,6 +72,7 @@ class VisualKind(str, Enum):
     ORIGINAL_MOTION_GRAPHIC = "original_motion_graphic"
     LICENSED_USER_ASSET = "licensed_user_asset"
     TEXT_CARD = "text_card"
+    LICENSED_STOCK_VIDEO = "licensed_stock_video"  # Clipe de banco licenciado (Pexels/Pixabay)
     LOCAL_AI_VIDEO = "local_ai_video"  # Futuro, desabilitado por padrão
 
 

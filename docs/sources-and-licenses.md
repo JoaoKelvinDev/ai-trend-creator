@@ -89,6 +89,32 @@
 
 ---
 
+## 4.1 Clipes de Vídeo de Banco (Etapa 9)
+
+Verificado em **2026-11-26** nas páginas oficiais. Ambos são usados só via API oficial, em volume
+baixo (até 15 buscas por vídeo, 2 vídeos/dia), com o clipe baixado para o storage local e usado como
+parte de um vídeo editado (narração, legenda e montagem próprias), nunca redistribuído isolado.
+
+### Pexels (provedor principal)
+- API: https://www.pexels.com/api/documentation/ — `GET /v1/videos/search` com `orientation=portrait`.
+- Limite padrão: 200 req/hora e 20.000 req/mês. Abuso ou contorno do limite encerra o acesso.
+- Licença: https://www.pexels.com/license/ e Termos (atualizados em 20/10/2026).
+  Uso comercial permitido; atribuição não obrigatória (apreciada); modificação permitida.
+- Proibido: vender/distribuir o clipe isolado; mostrar pessoa identificável de forma ofensiva ou
+  negativa; sugerir endosso de pessoas/marcas; usar conteúdo com marca/logo comercialmente para
+  produtos; mineração/cópia em massa e montar serviço concorrente.
+- A Pexels não garante autorização de imagem das pessoas filmadas: o Telegram avisa para conferir.
+
+### Pixabay (reserva)
+- API: https://pixabay.com/api/docs/ — `GET /api/videos/` (sem filtro de orientação; filtramos por dimensão).
+- Limite: 100 req/60 s. Respostas devem ficar em cache por 24 h. Downloads em massa proibidos.
+- Licença: https://pixabay.com/service/license-summary/ — uso gratuito, modificação permitida,
+  sem atribuição obrigatória. Mesmas proibições de uso isolado, marcas e pessoas reconhecíveis.
+
+### Registro por clipe
+`media_assets`: `provider` (pexels/pixabay), `model` = chave do clipe (`pexels:123`), `license_ref`
+com nome e URL da licença. O arquivo `.json` ao lado do asset guarda autor, página de origem e busca.
+
 ## 5. Plataformas de Publicação
 
 ### TikTok Content Posting API

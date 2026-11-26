@@ -82,6 +82,18 @@ class Settings(BaseSettings):
     MANUAL_IMPORT_ENABLED: bool = Field(default=True, description="Habilitar importação manual")
 
     # ──────────────────────────────────────────────
+    # Clipes de banco licenciado (Etapa 9)
+    # ──────────────────────────────────────────────
+    STOCK_VIDEO_ENABLED: bool = Field(default=True, description="Buscar clipes licenciados quando houver chave")
+    STOCK_VIDEO_PROVIDERS: str = Field(default="pexels,pixabay", description="Ordem de preferência, separada por vírgula")
+    PEXELS_API_KEY: str = Field(default="", description="Chave gratuita da Pexels API")
+    PIXABAY_API_KEY: str = Field(default="", description="Chave gratuita da Pixabay API")
+    STOCK_MAX_REQUESTS_PER_VIDEO: int = Field(default=15, ge=1, le=50, description="Teto de chamadas de busca por vídeo")
+    STOCK_CACHE_TTL_HOURS: int = Field(default=24, ge=24, le=168, description="Cache de buscas (Pixabay exige >= 24h)")
+    STOCK_REUSE_COOLDOWN_DAYS: int = Field(default=7, ge=0, le=90, description="Evitar repetir clipe usado recentemente")
+    STOCK_MAX_DOWNLOAD_MB: int = Field(default=60, ge=5, le=300, description="Tamanho máximo por clipe baixado")
+
+    # ──────────────────────────────────────────────
     # Telegram Bot (Aprovação)
     # ──────────────────────────────────────────────
     TELEGRAM_ENABLED: bool = Field(default=False, description="Habilitar bot Telegram")

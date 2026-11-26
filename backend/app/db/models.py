@@ -416,6 +416,10 @@ class StoryboardScene(Base, UUIDMixin, TimestampMixin):
         nullable=False,
     )
     prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Trecho real da narração coberto pela cena, texto sobreposto e transição
+    narration_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    overlay_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    transition: Mapped[str | None] = mapped_column(String(20), nullable=True)
     asset_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("media_assets.id", ondelete="SET NULL"),

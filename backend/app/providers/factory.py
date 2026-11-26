@@ -191,6 +191,40 @@ class ProviderFactory:
         return self._cache["asset_store"]
 
     # ──────────────────────────────────────────────
+    # Stock Video Providers (Etapa 9)
+    # ──────────────────────────────────────────────
+
+    def get_stock_video_providers(self) -> list:
+        """Provedores de clipe licenciado habilitados, na ordem de preferência.
+
+        Só entram provedores com chave configurada; lista vazia = usar imagens (fallback).
+        """
+        if not self._settings.STOCK_VIDEO_ENABLED:
+            return []
+        from pathlib import Path
+        from backend.app.providers.stock import PexelsVideoProvider, PixabayVideoProvider, SearchCache
+
+        cache = SearchCache(
+            Path(self._settings.LOCAL_STORAGE_ROOT) / "cache" / "stock",
+            ttl_hours=self._settings.STOCK_CACHE_TTL_HOURS,
+        )
+        available = {
+            "pexels": (PexelsVideoProvider, self._settings.PEXELS_API_KEY),
+            "pixabay": (PixabayVideoProvider, self._settings.PIXABAY_API_KEY),
+        }
+        providers = []
+        for name in [n.strip().lower() for n in self._settings.STOCK_VIDEO_PROVIDERS.split(",")]:
+            if name not in available:
+                continue
+            cls, key = available[name]
+            if not key:
+                continue
+            provider = cls(api_key=key, cache=cache)
+            self._validate_cost(provider)
+            providers.append(provider)
+        return providers
+
+    # ──────────────────────────────────────────────
     # Approval Providers
     # ──────────────────────────────────────────────
 

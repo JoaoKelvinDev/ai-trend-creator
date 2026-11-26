@@ -5,7 +5,7 @@ import hashlib
 import logging
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -486,163 +486,121 @@ def create_storyboard_use_case(project_id: UUID) -> StoryboardResult:
 
 
 async def _create_storyboard_async(project_id: UUID) -> StoryboardResult:
-    from backend.app.db.session import get_db_context
-    from backend.app.db.models import VideoProject, Script
-    from sqlalchemy import select
+    """Cria o storyboard uma única vez por projeto/revisão (Etapa 9B: cenas com clipes)."""
+    from backend.app.agents.storyboarder import create_storyboard_use_case as _plan_storyboard
+    from backend.app.db.models import StoryboardScene
 
     async with get_db_context() as db:
         project = await db.get(VideoProject, project_id)
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
-
-        # Buscar script mais recente para este projeto (revisão do script pode diferir da do projeto)
-        result = await db.execute(
-            select(Script).where(
-                Script.project_id == project_id,
-            ).order_by(Script.created_at.desc())
-        )
-        script_model = result.scalars().first()
-        if not script_model:
-            raise ValueError(f"Script não encontrado para projeto {project_id}")
-
-        # Converter Script model para ScriptV1
-        from backend.app.schemas.candidates import ScriptV1, NarrationSegment, OnScreenText, ClaimSource
-        import json
-
-        # Reconstruir narration_segments do script_text
-        # O script_text é a concatenação dos segmentos, precisamos dividir
-        narration_text = script_model.script_text
-        narration_segments = []
-        # Tentar recuperar do outline_json se disponível
-        outline = script_model.outline_json or {}
-
-        if script_model.citations_json:
-            citations = script_model.citations_json.get("claim_sources", [])
-        else:
-            citations = []
-
-        # Criar segmentos básicos baseados no texto
-        # Estimativa simples: dividir por sentenças ou usar outline
-        # Para o fallback, criar um segmento por ~100 chars
-        words = narration_text.split()
-        words_per_segment = max(1, len(words) // max(1, len(outline.get("key_claims", [1]))))
-
-        # Usar os key_claims do outline como guia para segmentos
-        key_claims = outline.get("key_claims", [])
-        if key_claims:
-            for i, claim in enumerate(key_claims):
-                seg_start = i * (script_model.duration_estimate_s * 1000 // max(1, len(key_claims)))
-                seg_duration = script_model.duration_estimate_s * 1000 // max(1, len(key_claims))
-                narration_segments.append(NarrationSegment(
-                    segment_id=f"s{i+1}",
-                    text=claim,
-                    start_estimate_ms=seg_start,
-                    duration_estimate_ms=seg_duration,
-                    scene_id=f"scene_{i+1}",
-                ))
-        else:
-            # Fallback: um segmento único
-            narration_segments.append(NarrationSegment(
-                segment_id="s1",
-                text=narration_text[:500],
-                start_estimate_ms=0,
-                duration_estimate_ms=int(script_model.duration_estimate_s * 1000),
-                scene_id="scene_1",
-            ))
-
-        # Reconstruir on_screen_text do outline
-        on_screen_text = []
-        hook = outline.get("hook", "")
-        angle = outline.get("angle", "")
-        if hook:
-            on_screen_text.append(OnScreenText(
-                text_id="t1",
-                text=hook[:100],
-                start_ms=0,
-                duration_ms=5000,
-                position="top",
-                style="highlight",
-            ))
-        if angle:
-            on_screen_text.append(OnScreenText(
-                text_id="t2",
-                text=angle[:100],
-                start_ms=5000,
-                duration_ms=10000,
-                position="center",
-                style="default",
-            ))
-
-        # Reconstruir claim_sources
-        claim_sources = []
-        for cs in citations:
-            claim_sources.append(ClaimSource(
-                claim=cs.get("claim", ""),
-                source_url=cs.get("source_url"),
-                source_title=cs.get("source_title"),
-                source_type=cs.get("source_type", "other"),
-                verified=cs.get("verified", False),
-                confidence=cs.get("confidence", 0.5),
-            ))
-
-        script_v1 = ScriptV1(
-            trace_id=uuid4(),
-            project_id=project_id,
-            revision=project.revision,
-            narration_segments=narration_segments,
-            on_screen_text=on_screen_text,
-            title=outline.get("hook", "Sem título")[:150],
-            caption=script_model.script_text[:2200],
-            hashtags=outline.get("hashtags", []),
-            claim_sources=claim_sources,
-            duration_estimate_seconds=script_model.duration_estimate_s,
-        )
-
-    # Usar o Storyboarder agent
-    from backend.app.agents.storyboarder import Storyboarder
-    storyboarder = Storyboarder()
-    storyboard = await storyboarder.create_storyboard(script_v1)
-
-    # Persistir storyboard no banco
-    async with get_db_context() as db:
-        project = await db.get(VideoProject, project_id)
-        if not project:
-            raise ValueError(f"Projeto {project_id} não encontrado")
-
-        # Salvar cenas uma única vez por projeto/revisão.
-        from backend.app.db.models import StoryboardScene
-        existing_scenes = (await db.execute(
-            select(StoryboardScene).where(
+        existing = (await db.execute(
+            select(StoryboardScene.id).where(
                 StoryboardScene.project_id == project_id,
                 StoryboardScene.revision == project.revision,
             )
         )).scalars().all()
-        if existing_scenes:
-            return StoryboardResult(scenes_count=len(existing_scenes))
-
-        for scene in storyboard.scenes:
-            visual_kind_value = scene.visual_kind.value if hasattr(scene.visual_kind, 'value') else str(scene.visual_kind)
-            scene_model = StoryboardScene(
-                project_id=project_id,
-                revision=project.revision,
-                order_index=scene.order,
-                start_ms=scene.start_ms,
-                duration_ms=scene.duration_ms,
-                visual_kind=visual_kind_value,
-                prompt=scene.visual_prompt,
-            )
-            db.add(scene_model)
-
-        project.state = "STORYBOARDED"
-        await db.commit()
-
-    return StoryboardResult(scenes_count=len(storyboard.scenes))
+    if existing:
+        return StoryboardResult(scenes_count=len(existing))
+    result = await _plan_storyboard(project_id)
+    return StoryboardResult(scenes_count=result.scenes_count)
 
 
 def generate_assets_use_case(project_id: UUID) -> AssetsResult:
     """Gera assets (imagens, áudio) para o storyboard."""
     import asyncio
     return asyncio.run(_generate_assets_async(project_id))
+
+
+STOCK_PROVIDER_NAMES = ("pexels", "pixabay")
+
+
+async def _build_stock_selector(db, project_id: UUID):
+    """Seletor de clipes para este vídeo, ou None se não houver provedor com chave."""
+    providers = get_provider_factory().get_stock_video_providers()
+    if not providers:
+        return None
+    from backend.app.db.models import MediaAsset
+    from backend.app.providers.stock import StockClipSelector
+
+    settings = get_settings()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=settings.STOCK_REUSE_COOLDOWN_DAYS)
+    recent = (await db.execute(
+        select(MediaAsset.model).where(
+            MediaAsset.provider.in_(STOCK_PROVIDER_NAMES),
+            (MediaAsset.created_at >= cutoff) | (MediaAsset.owner_project_id == project_id),
+        )
+    )).scalars().all()
+    return StockClipSelector(
+        providers,
+        max_remote_calls=settings.STOCK_MAX_REQUESTS_PER_VIDEO,
+        excluded_keys={key for key in recent if key},
+    )
+
+
+async def _fetch_stock_clip_asset(db, selector, asset_store, *, project_id: UUID, scene) -> UUID | None:
+    """Busca, baixa e registra um clipe para a cena. Falhas retornam None (cena usa imagem)."""
+    from backend.app.agents.scene_planner import decode_queries
+    from backend.app.db.models import MediaAsset
+    from backend.app.domain.enums import MediaAssetKind
+
+    settings = get_settings()
+    queries = decode_queries(scene.prompt)
+    if not queries:
+        return None
+    clip = await selector.select(queries, min_duration_s=scene.duration_ms / 1000)
+    if clip is None:
+        logger.info("Nenhum clipe de stock para a cena", extra={"scene_id": str(scene.id), "queries": queries})
+        return None
+    provider = next(p for p in selector._providers if p.provider_name == clip.provider)
+    tmp_dir = Path(settings.LOCAL_STORAGE_ROOT) / "tmp" / "stock"
+    tmp_path = tmp_dir / f"{clip.provider}_{clip.external_id}.mp4"
+    try:
+        await provider.download(clip, tmp_path, max_bytes=settings.STOCK_MAX_DOWNLOAD_MB * 1024 * 1024)
+        asset_id = uuid4()
+        meta = await asset_store.put(
+            tmp_path,
+            asset_id=asset_id,
+            kind="video_clip",
+            metadata={
+                "mime_type": "video/mp4",
+                "width": clip.width,
+                "height": clip.height,
+                "duration_ms": int(clip.duration_s * 1000),
+                "provider": clip.provider,
+                "model": clip.key,
+                "license_ref": f"{clip.license_name} ({clip.license_url})",
+                "owner_project_id": str(project_id),
+                "scene_id": str(scene.id),
+                **{f"source_{k}": v for k, v in clip.to_metadata().items()},
+            },
+        )
+        stored_path = await asset_store.get(asset_id)
+    except Exception as exc:
+        logger.warning("Falha ao baixar clipe de stock", extra={
+            "clip": clip.key, "error": f"{type(exc).__name__}: {exc}",
+        })
+        selector.mark_used(clip)
+        return None
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    selector.mark_used(clip)
+    db.add(MediaAsset(
+        id=asset_id,
+        owner_project_id=project_id,
+        kind=MediaAssetKind.VIDEO_CLIP,
+        uri=str(stored_path),
+        sha256=meta.sha256,
+        mime="video/mp4",
+        width=clip.width,
+        height=clip.height,
+        duration_ms=int(clip.duration_s * 1000),
+        provider=clip.provider,
+        model=clip.key,
+        license_ref=f"{clip.license_name} ({clip.license_url})",
+    ))
+    return asset_id
 
 
 async def _generate_assets_async(project_id: UUID) -> AssetsResult:
@@ -678,14 +636,31 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
 
         assets_created = 0
 
-        # 1. Gerar imagens para cenas visuais
+        # 1. Clipes licenciados (Etapa 9A) e imagens para cenas visuais
+        selector = await _build_stock_selector(db, project_id)
         for scene in scenes:
             if scene.asset_id:
                 continue
-            if scene.visual_kind in (VisualKind.LOCAL_AI_IMAGE, VisualKind.ORIGINAL_MOTION_GRAPHIC, VisualKind.TEXT_CARD):
+            if scene.visual_kind == VisualKind.LICENSED_STOCK_VIDEO and selector is not None:
+                clip_asset_id = await _fetch_stock_clip_asset(
+                    db, selector, asset_store, project_id=project_id, scene=scene,
+                )
+                if clip_asset_id:
+                    scene.asset_id = clip_asset_id
+                    assets_created += 1
+                    continue
+            if scene.visual_kind in (
+                VisualKind.LOCAL_AI_IMAGE, VisualKind.ORIGINAL_MOTION_GRAPHIC,
+                VisualKind.TEXT_CARD, VisualKind.LICENSED_STOCK_VIDEO,
+            ):
+                # Cena de stock sem clipe disponível cai para imagem (fallback honesto, registrado no asset).
                 from backend.app.providers.images.base import ImageSpec
                 spec = ImageSpec(
-                    prompt=scene.prompt or "",
+                    prompt=(
+                        scene.narration_text or scene.prompt or ""
+                        if scene.visual_kind == VisualKind.LICENSED_STOCK_VIDEO
+                        else scene.prompt or ""
+                    ),
                     width=1080,
                     height=1920,
                     metadata={"scene_id": str(scene.id), "project_id": str(project_id)},
@@ -870,11 +845,13 @@ async def _render_video_async(project_id: UUID) -> RenderResult:
 
         # Coletar arquivos de imagem das cenas
         scene_files = []
+        scene_durations_ms = []
         for scene in scenes:
             if scene.asset_id:
                 asset = await db.get(MediaAsset, scene.asset_id)
-                if asset and asset.uri:
+                if asset and asset.uri and Path(asset.uri).exists():
                     scene_files.append(Path(asset.uri))
+                    scene_durations_ms.append(scene.duration_ms)
 
         if not scene_files:
             raise ValueError("Nenhuma cena com asset de imagem encontrada para renderização")
@@ -914,6 +891,7 @@ async def _render_video_async(project_id: UUID) -> RenderResult:
             subtitle_path=subtitle_path,
             thumbnail_time_ms=1000,
             output_id=f"{project_id}_r{project.revision}",
+            scene_durations_ms=scene_durations_ms,
         )
 
         # Persistir os artefatos do próprio projeto; nunca escolher o arquivo
@@ -933,6 +911,7 @@ async def _render_video_async(project_id: UUID) -> RenderResult:
                     select(MediaAsset).where(
                         MediaAsset.owner_project_id == project_id,
                         MediaAsset.kind == kind,
+                        MediaAsset.provider == "ffmpeg",
                     )
                 )).scalars().first()
                 values = {
@@ -995,6 +974,7 @@ async def _quality_check_async(project_id: UUID) -> QualityResult:
                 MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
                 MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
+                MediaAsset.provider == "ffmpeg",  # vídeo final, não clipe de stock
             )
         )
         video_asset = result.scalar_one_or_none()
@@ -1144,6 +1124,7 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
                 MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
                 MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
+                MediaAsset.provider == "ffmpeg",  # vídeo final, não clipe de stock
             )
         )
         video_asset = result.scalar_one_or_none()
@@ -1350,6 +1331,7 @@ async def _export_package_async(project_id: UUID) -> ExportResult:
                 MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
                 MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
+                MediaAsset.provider == "ffmpeg",  # vídeo final, não clipe de stock
             )
         )
         video_asset = result.scalar_one_or_none()

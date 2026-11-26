@@ -278,137 +278,67 @@ class Storyboarder:
 
 
 async def create_storyboard_use_case(project_id: UUID) -> StoryboardResult:
-    """Caso de uso para criar storyboard (chamado pelo orchestrator)."""
+    """Cria o storyboard (Etapa 9B): cenas curtas sobre a narração real + buscas de clipe."""
+    from backend.app.agents.scene_planner import encode_queries, plan_scenes
     from backend.app.db.session import get_db_context
-    from backend.app.db.models import VideoProject, Script
+    from backend.app.db.models import VideoProject, Script, StoryboardScene
+    from backend.app.domain.enums import VisualKind
     from sqlalchemy import select
 
     async with get_db_context() as db:
         project = await db.get(VideoProject, project_id)
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
-
-        # Buscar script mais recente para este projeto (revisão do script pode diferir da do projeto)
-        result = await db.execute(
-            select(Script).where(
-                Script.project_id == project_id,
-            ).order_by(Script.created_at.desc())
-        )
-        script_model = result.scalars().first()
+        # Script mais recente (a revisão do script pode diferir da do projeto)
+        script_model = (await db.execute(
+            select(Script).where(Script.project_id == project_id).order_by(Script.created_at.desc())
+        )).scalars().first()
         if not script_model:
             raise ValueError(f"Script não encontrado para projeto {project_id}")
-
-        # Converter Script model para ScriptV1
-        from backend.app.schemas.candidates import ScriptV1, NarrationSegment, OnScreenText, ClaimSource
-        import json
-
-        # Reconstruir narration_segments do script_text
-        narration_text = script_model.script_text
-        narration_segments = []
+        script_text = script_model.script_text
         outline = script_model.outline_json or {}
+        title = outline.get("title") or outline.get("hook") or ""
+        revision = project.revision
 
-        if script_model.citations_json:
-            citations = script_model.citations_json.get("claim_sources", [])
-        else:
-            citations = []
+    try:
+        llm = get_provider_factory().get_llm_provider()
+    except Exception as exc:  # sem LLM, as buscas saem de palavras-chave
+        logger.warning("LLM indisponível para buscas de cena", extra={"error": str(exc)})
+        llm = None
+    planned = await plan_scenes(script_text, title, llm)
+    if not planned:
+        raise ValueError(f"Roteiro vazio; impossível montar storyboard do projeto {project_id}")
 
-        # Usar os key_claims do outline como guia para segmentos
-        key_claims = outline.get("key_claims", [])
-        if key_claims:
-            for i, claim in enumerate(key_claims):
-                seg_start = i * (script_model.duration_estimate_s * 1000 // max(1, len(key_claims)))
-                seg_duration = script_model.duration_estimate_s * 1000 // max(1, len(key_claims))
-                narration_segments.append(NarrationSegment(
-                    segment_id=f"s{i+1}",
-                    text=claim,
-                    start_estimate_ms=seg_start,
-                    duration_estimate_ms=seg_duration,
-                    scene_id=f"scene_{i+1}",
-                ))
-        else:
-            # Fallback: um segmento único
-            narration_segments.append(NarrationSegment(
-                segment_id="s1",
-                text=narration_text[:500],
-                start_estimate_ms=0,
-                duration_estimate_ms=int(script_model.duration_estimate_s * 1000),
-                scene_id="scene_1",
-            ))
-
-        # Reconstruir on_screen_text do outline
-        on_screen_text = []
-        hook = outline.get("hook", "")
-        angle = outline.get("angle", "")
-        if hook:
-            on_screen_text.append(OnScreenText(
-                text_id="t1",
-                text=hook[:100],
-                start_ms=0,
-                duration_ms=5000,
-                position="top",
-                style="highlight",
-            ))
-        if angle:
-            on_screen_text.append(OnScreenText(
-                text_id="t2",
-                text=angle[:100],
-                start_ms=5000,
-                duration_ms=10000,
-                position="center",
-                style="default",
-            ))
-
-        # Reconstruir claim_sources
-        claim_sources = []
-        for cs in citations:
-            claim_sources.append(ClaimSource(
-                claim=cs.get("claim", ""),
-                source_url=cs.get("source_url"),
-                source_title=cs.get("source_title"),
-                source_type=cs.get("source_type", "other"),
-                verified=cs.get("verified", False),
-                confidence=cs.get("confidence", 0.5),
-            ))
-
-        script_v1 = ScriptV1(
-            trace_id=uuid4(),
-            project_id=project_id,
-            revision=project.revision,
-            narration_segments=narration_segments,
-            on_screen_text=on_screen_text,
-            title=outline.get("hook", "Sem título")[:150],
-            caption=script_model.script_text[:2200],
-            hashtags=outline.get("hashtags", []),
-            claim_sources=claim_sources,
-            duration_estimate_seconds=script_model.duration_estimate_s,
-        )
-
-    # Usar o Storyboarder agent
-    storyboarder = Storyboarder()
-    storyboard = await storyboarder.create_storyboard(script_v1)
-
-    # Persistir storyboard no banco
     async with get_db_context() as db:
         project = await db.get(VideoProject, project_id)
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
+        # Idempotência: refazer o storyboard desta revisão substitui as cenas anteriores
+        existing = (await db.execute(
+            select(StoryboardScene).where(
+                StoryboardScene.project_id == project_id,
+                StoryboardScene.revision == revision,
+            )
+        )).scalars().all()
+        for scene in existing:
+            await db.delete(scene)
+        await db.flush()
 
-        # Salvar cenas
-        from backend.app.db.models import StoryboardScene
-        for scene in storyboard.scenes:
-            visual_kind_value = scene.visual_kind.value if hasattr(scene.visual_kind, 'value') else str(scene.visual_kind)
-            scene_model = StoryboardScene(
+        for scene in planned:
+            db.add(StoryboardScene(
                 project_id=project_id,
-                revision=project.revision,
+                revision=revision,
                 order_index=scene.order,
                 start_ms=scene.start_ms,
                 duration_ms=scene.duration_ms,
-                visual_kind=visual_kind_value,
-                prompt=scene.visual_prompt,
-            )
-            db.add(scene_model)
+                visual_kind=VisualKind.LICENSED_STOCK_VIDEO.value,
+                prompt=encode_queries(scene.queries),
+                narration_text=scene.narration_text,
+                overlay_text=title[:120] if scene.order == 0 and title else None,
+                transition="cut",
+            ))
 
         project.state = "STORYBOARDED"
         await db.commit()
 
-    return StoryboardResult(scenes_count=len(storyboard.scenes))
+    return StoryboardResult(scenes_count=len(planned))

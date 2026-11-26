@@ -122,6 +122,18 @@ class FFmpegRenderer:
                 h.update(chunk)
         return h.hexdigest()
 
+    async def _probe_duration_ms(self, media_path: Path) -> int:
+        """Duração de um arquivo de mídia (ms) via ffprobe."""
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", media_path.as_posix(),
+        ]
+        loop = asyncio.get_event_loop()
+        code, out, err = await loop.run_in_executor(self._executor, self._run_ffprobe_sync, cmd, self._project_root)
+        if code != 0 or not out.strip():
+            raise RuntimeError(f"ffprobe não leu a duração de {media_path.name}: {err.strip()}")
+        return round(float(out.strip()) * 1000)
+
     async def render_video(
         self,
         scene_files: list[Path],
@@ -129,18 +141,20 @@ class FFmpegRenderer:
         subtitle_path: Path | None = None,
         thumbnail_time_ms: int = 1000,
         output_id: str | None = None,
+        scene_durations_ms: list[int] | None = None,
     ) -> RenderResult:
         """
         Render final video from scenes, audio, and optional subtitles.
 
-        Args:
-            scene_files: List of image/video files for each scene (in order)
-            audio_path: Path to narration audio file
-            subtitle_path: Optional SRT/ASS subtitle file
-            thumbnail_time_ms: Time to extract thumbnail
+        A duração final segue a narração real (+ cauda curta); as cenas são reescaladas
+        proporcionalmente para cobrir exatamente esse tempo.
 
-        Returns:
-            RenderResult with video metadata
+        Args:
+            scene_files: imagens ou clipes de vídeo de cada cena (em ordem)
+            audio_path: narração
+            subtitle_path: legenda SRT/ASS opcional
+            thumbnail_time_ms: instante da miniatura
+            scene_durations_ms: duração planejada de cada cena (proporções); None = iguais
         """
         start_time = time.perf_counter()
 
@@ -148,86 +162,27 @@ class FFmpegRenderer:
         file_id = output_id or uuid.uuid4().hex[:12]
         video_path = self._output_dir / f"render_{file_id}.mp4"
         thumbnail_path = self._output_dir / f"thumb_{file_id}.jpg"
-        video_path_posix = video_path.as_posix()
-        thumbnail_path_posix = thumbnail_path.as_posix()
 
-        # Build filter complex for concatenating scenes with zoom/pan
-        filter_parts = []
-        input_files = []
-
-        # Add scene inputs (use as_posix for Windows compatibility)
-        for i, scene_file in enumerate(scene_files):
-            input_files.extend(["-i", scene_file.as_posix()])
-
-        # Add audio input
-        input_files.extend(["-i", audio_path.as_posix()])
-
-        # Add subtitle input if provided
-        subtitle_input_idx = len(scene_files)
-        if subtitle_path and subtitle_path.exists():
-            input_files.extend(["-i", subtitle_path.as_posix()])
-
-        # Calculate duration per scene to match target
-        total_scenes = len(scene_files)
-        scene_duration_ms = self._config.target_duration_ms // total_scenes
-
-        # Build filter graph
-        filter_idx = 0
-        last_output = ""
-
-        for i, scene_file in enumerate(scene_files):
-            input_idx = i
-            # Scale and pad to target resolution with zoom/pan effect
-            filter_parts.append(
-                f"[{input_idx}:v]scale={self._config.width}:{self._config.height}:force_original_aspect_ratio=decrease,"
-                f"pad={self._config.width}:{self._config.height}:(ow-iw)/2:(oh-ih)/2,"
-                f"zoompan=z='min(zoom+0.0015,1.2)':d={scene_duration_ms // (1000 // self._config.fps)}:s={self._config.width}x{self._config.height}:fps={self._config.fps}[v{i}]"
-            )
-            last_output = f"[v{i}]"
-
-        # Concatenate all scene videos
-        if total_scenes > 1:
-            concat_inputs = "".join(f"[v{i}]" for i in range(total_scenes))
-            filter_parts.append(f"{concat_inputs}concat=n={total_scenes}:v=1:a=0[video_out]")
-            video_output = "[video_out]"
-        else:
-            video_output = "[v0]"
-
-        # Add subtitles if provided (use as_posix for Windows)
-        if subtitle_path and subtitle_path.exists():
-            filter_parts.append(f"{video_output}subtitles='{subtitle_path.as_posix()}'[video_sub]")
-            video_output = "[video_sub]"
-
-        filter_complex = ";".join(filter_parts)
-
-        # Build FFmpeg command
-        cmd = [
-            "ffmpeg", "-y",
-            *input_files,
-            "-filter_complex", filter_complex,
-            "-map", video_output,
-            "-map", f"{len(scene_files)}:a",  # audio from narration
-            "-c:v", self._config.preset.video_codec,
-            *self._config.preset.video_codec_params,
-            "-c:a", self._config.preset.audio_codec,
-            "-b:a", self._config.preset.audio_bitrate,
-            "-r", str(self._config.preset.fps),
-            "-pix_fmt", self._config.preset.pixel_format,
-            "-movflags", self._config.preset.movflags,
-            "-shortest",  # stop at shortest stream (audio)
-            video_path_posix,
-        ]
+        audio_ms = await self._probe_duration_ms(audio_path)
+        cmd = build_render_command(
+            scene_files=scene_files,
+            audio_path=audio_path,
+            subtitle_path=subtitle_path if subtitle_path and subtitle_path.exists() else None,
+            output_path=video_path,
+            audio_duration_ms=audio_ms,
+            scene_durations_ms=scene_durations_ms,
+            config=self._config,
+        )
 
         # Log command for reproducibility
         ffmpeg_cmd_str = " ".join(cmd)
         logger.info("Iniciando renderização FFmpeg", extra={
-            "scenes": total_scenes,
-            "target_duration_ms": self._config.target_duration_ms,
+            "scenes": len(scene_files),
+            "audio_ms": audio_ms,
             "output": str(video_path),
             "cmd": ffmpeg_cmd_str,
         })
 
-        # Execute in thread pool
         loop = asyncio.get_event_loop()
         returncode, stdout, stderr = await loop.run_in_executor(
             self._executor,
@@ -239,19 +194,14 @@ class FFmpegRenderer:
         render_time_ms = int((time.perf_counter() - start_time) * 1000)
 
         if returncode != 0:
-            logger.error("FFmpeg falhou", extra={"stderr": stderr, "cmd": ffmpeg_cmd_str})
-            raise RuntimeError(f"FFmpeg falhou (exit {returncode}): {stderr}")
+            logger.error("FFmpeg falhou", extra={"stderr": stderr[-4000:], "cmd": ffmpeg_cmd_str})
+            raise RuntimeError(f"FFmpeg falhou (exit {returncode}): {stderr[-2000:]}")
 
         if not video_path.exists():
             raise RuntimeError(f"FFmpeg não gerou arquivo de saída: {video_path}")
 
-        # Extract thumbnail
         await self._extract_thumbnail(video_path, thumbnail_path, thumbnail_time_ms)
-
-        # Validate with ffprobe
         video_info = await self._probe_video(video_path)
-
-        # Calculate hash and size
         sha256 = self._calculate_sha256(video_path)
         file_size = video_path.stat().st_size
 
@@ -375,3 +325,106 @@ class FFmpegRenderer:
     async def close(self) -> None:
         """Close thread pool."""
         self._executor.shutdown(wait=True)
+
+
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+TAIL_MS = 400  # respiro depois da última palavra
+PROGRESS_BAR_HEIGHT = 10
+
+
+def allocate_durations(weights_ms: list[int] | None, count: int, total_ms: int) -> list[int]:
+    """Distribui `total_ms` entre as cenas proporcionalmente aos pesos (soma exata)."""
+    if count <= 0:
+        return []
+    weights = [max(1, int(w)) for w in (weights_ms or [])][:count]
+    if len(weights) != count:
+        weights = [1] * count
+    total_weight = sum(weights)
+    durations = [int(total_ms * w / total_weight) for w in weights]
+    durations[-1] += total_ms - sum(durations)  # arredondamento vai para a última cena
+    return durations
+
+
+def escape_filter_path(path: Path) -> str:
+    """Caminho dentro de um filtro do FFmpeg (subtitles=...): escapa ':' e aspas (Windows)."""
+    return path.as_posix().replace(":", "\\:").replace("'", "\\'")
+
+
+def build_render_command(
+    *,
+    scene_files: list[Path],
+    audio_path: Path,
+    subtitle_path: Path | None,
+    output_path: Path,
+    audio_duration_ms: int,
+    scene_durations_ms: list[int] | None,
+    config: "RenderConfig",
+) -> list[str]:
+    """Monta o comando FFmpeg (função pura, testável sem executar o FFmpeg)."""
+    if not scene_files:
+        raise ValueError("Nenhuma cena para renderizar")
+    w, h, fps = config.width, config.height, config.fps
+    total_ms = audio_duration_ms + TAIL_MS
+    durations = allocate_durations(scene_durations_ms, len(scene_files), total_ms)
+
+    inputs: list[str] = []
+    filters: list[str] = []
+    cover = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+    for i, (scene_file, dur_ms) in enumerate(zip(scene_files, durations)):
+        dur_s = f"{dur_ms / 1000:.3f}"
+        if scene_file.suffix.lower() in VIDEO_SUFFIXES:
+            # Clipe: repete se for mais curto que a cena; o áudio do clipe é descartado.
+            inputs += ["-stream_loop", "-1", "-t", dur_s, "-i", scene_file.as_posix()]
+            filters.append(
+                f"[{i}:v]{cover},fps={fps},trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
+            )
+        else:
+            # Imagem: preencher a tela e aplicar zoom lento (Ken Burns).
+            frames = max(1, round(dur_ms / 1000 * fps))
+            inputs += ["-i", scene_file.as_posix()]
+            filters.append(
+                f"[{i}:v]{cover},zoompan=z='min(zoom+0.0008,1.12)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={w}x{h}:fps={fps},"
+                f"trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
+            )
+
+    audio_idx = len(scene_files)
+    inputs += ["-i", audio_path.as_posix()]
+
+    n = len(scene_files)
+    if n > 1:
+        filters.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[vcat]")
+        current = "[vcat]"
+    else:
+        current = "[v0]"
+
+    # Barra de progresso no topo (cresce com o tempo do vídeo)
+    total_s = f"{total_ms / 1000:.3f}"
+    filters.append(f"color=c=white@0.9:s={w}x{PROGRESS_BAR_HEIGHT}:r={fps}[bar]")
+    filters.append(f"{current}[bar]overlay=x='-W+W*t/{total_s}':y=0:shortest=1[vbar]")
+    current = "[vbar]"
+
+    if subtitle_path is not None:
+        filters.append(f"{current}subtitles='{escape_filter_path(subtitle_path)}'[vsub]")
+        current = "[vsub]"
+
+    # Áudio: narração + silêncio até o fim da cauda
+    filters.append(f"[{audio_idx}:a]apad[aout]")
+
+    preset = config.preset
+    return [
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", current,
+        "-map", "[aout]",
+        "-t", total_s,
+        "-c:v", preset.video_codec,
+        *preset.video_codec_params,
+        "-c:a", preset.audio_codec,
+        "-b:a", preset.audio_bitrate,
+        "-r", str(preset.fps),
+        "-pix_fmt", preset.pixel_format,
+        "-movflags", preset.movflags,
+        output_path.as_posix(),
+    ]
