@@ -3,16 +3,17 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from typing import Generator
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
 
 from backend.app.core.config import get_settings, Settings
 from backend.app.db.base import Base
+from backend.app.db import models as db_models
 from backend.app.db.session import get_db_session
 from backend.app.db.redis import get_redis
 from backend.app.main import create_app
@@ -60,14 +61,15 @@ def event_loop() -> Generator[asyncio.AbstractEventLoop, None, None]:
 
 
 @pytest.fixture(scope="function")
-async def test_engine(test_settings: Settings):
-    """Engine de teste (SQLite em memória)."""
+async def test_engine(test_settings: Settings, tmp_path: Path):
+    """Engine SQLite isolado por teste."""
+    database_path = tmp_path / "test.sqlite3"
     engine = create_async_engine(
-        test_settings.DATABASE_URL,
+        f"sqlite+aiosqlite:///{database_path.as_posix()}",
         echo=False,
-        poolclass=NullPool,
     )
     async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     yield engine
     await engine.dispose()

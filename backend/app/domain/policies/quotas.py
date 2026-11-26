@@ -111,4 +111,4 @@ class TimezonePolicy:
 
 # Instâncias globais para uso fácil
 quota_policy = QuotaPolicy()
-timezone_policy = TimezonePolicy()
+timezone_policy = TimezonePolicy(get_settings().APP_TIMEZONE)

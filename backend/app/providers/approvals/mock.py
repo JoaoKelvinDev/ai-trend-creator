@@ -39,6 +39,10 @@ class MockApprovalProvider(ApprovalProvider):
         if self._should_fail:
             return False
 
+        pending = self._pending.get(request.approval_id)
+        if pending and request.approval_id not in self._decisions:
+            return True
+
         self._pending[request.approval_id] = request
         self._events[request.approval_id] = asyncio.Event()
 

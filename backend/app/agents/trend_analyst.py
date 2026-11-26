@@ -161,6 +161,15 @@ class TrendAnalyst:
         if candidate.missing_metrics:
             parts.append(f"MÉTRICAS FALTANTES: {', '.join(candidate.missing_metrics)}")
 
+        # Crescimento somente quando há dois snapshots comparáveis.
+        if metrics.growth_rate is not None:
+            parts.append(f"CRESCIMENTO ENTRE SNAPSHOTS: {metrics.growth_rate:.4f}")
+            previous = candidate.raw_data.get("previous_metrics", {})
+            if previous.get("captured_at"):
+                parts.append(f"SNAPSHOT ANTERIOR: {previous['captured_at']}")
+        else:
+            parts.append("CRESCIMENTO ENTRE SNAPSHOTS: indisponível (não estimar por views acumuladas)")
+
         # Raw data resumido
         if candidate.raw_data:
             raw_summary = {k: v for k, v in candidate.raw_data.items() if k in ("channel_title", "tags", "duration")}
@@ -174,10 +183,16 @@ class TrendAnalyst:
         signals_data = llm_result["signals"]
         signals = TrendSignals(**signals_data)
 
-        # Validar score ponderado bate com signals
+        missing_signals = list(llm_result.get("missing_signals", []))
+        if candidate.metrics.growth_rate is None:
+            signals.growth = 0.0
+            if "growth" not in missing_signals:
+                missing_signals.append("growth")
+
+        # O score persistido é sempre a fórmula auditável; o LLM não pode
+        # transformar popularidade acumulada em crescimento sem snapshots.
         calculated_score = signals.weighted_score()
         llm_score = llm_result["score"]
-        # Usar o score do LLM mas logar divergência
         if abs(calculated_score - llm_score) > 5.0:
             logger.warning("Score LLM diverge do calculado", extra={
                 "llm_score": llm_score,
@@ -188,10 +203,10 @@ class TrendAnalyst:
         return TrendAssessmentV1(
             trace_id=uuid4(),
             trend_id=candidate.trend_id,
-            score=llm_score,
+            score=calculated_score,
             confidence=llm_result["confidence"],
             signals=signals,
-            missing_signals=llm_result.get("missing_signals", []),
+            missing_signals=missing_signals,
             rationale=llm_result["rationale"],
             safety_flags=llm_result.get("safety_flags", []),
             evidence_refs=llm_result.get("evidence_refs", []),
@@ -202,15 +217,11 @@ class TrendAnalyst:
         """Assessment determinístico quando LLM falha."""
         metrics = candidate.metrics
 
-        # Growth: baseado em views e recência
-        growth = 30.0
-        if metrics.views:
-            if metrics.views > 100000:
-                growth = 80.0
-            elif metrics.views > 10000:
-                growth = 60.0
-            elif metrics.views > 1000:
-                growth = 40.0
+        # Growth exige variação observada entre snapshots. Views acumuladas
+        # não são crescimento e não recebem pontuação substituta.
+        growth = 0.0
+        if metrics.growth_rate is not None:
+            growth = max(0.0, min(100.0, 50.0 + metrics.growth_rate * 100.0))
 
         # Recency
         recency = 50.0
@@ -258,6 +269,8 @@ class TrendAnalyst:
         )
 
         missing = list(candidate.missing_metrics)
+        if metrics.growth_rate is None:
+            missing.append("growth")
         if not candidate.published_at:
             missing.append("published_at")
 
@@ -284,47 +297,82 @@ class TrendAnalyst:
 
 
 async def assess_cluster_trends(cluster_id: UUID) -> list[TrendAssessmentV1]:
-    """Avalia todas as tendências de um cluster."""
-    from backend.app.db.models import TrendClusterItem, TrendItem
+    """Avalia um cluster usando os dois snapshots mais recentes de cada item."""
+    from sqlalchemy import select
+    from backend.app.db.models import TrendClusterItem, TrendItem, TrendSnapshot
     from backend.app.db.session import get_db_context
+    from backend.app.schemas.trends import TrendMetrics, TrendLanguage, NicheCategory
 
     async with get_db_context() as db:
-        # Buscar trends do cluster
         result = await db.execute(
-            TrendItem.__table__.select().join(
-                TrendClusterItem, TrendClusterItem.trend_item_id == TrendItem.id
-            ).where(TrendClusterItem.cluster_id == cluster_id)
+            select(TrendItem)
+            .join(TrendClusterItem, TrendClusterItem.trend_item_id == TrendItem.id)
+            .where(TrendClusterItem.cluster_id == cluster_id)
         )
-        trend_items = result.mappings().all()
+        trend_items = list(result.scalars().all())
+        if not trend_items:
+            return []
 
-    if not trend_items:
-        return []
-
-    # Converter para TrendCandidateV1
-    candidates = []
-    for t in trend_items:
-        from backend.app.schemas.trends import TrendMetrics, TrendLanguage, NicheCategory
-        candidate = TrendCandidateV1(
-            trace_id=uuid4(),
-            trend_id=t["id"],
-            source=TrendSource(t["provider"]),
-            external_id=t["source_id"],
-            title=t["title"],
-            url=t["original_url"],
-            observed_at=t["discovered_at"],
-            published_at=t["published_at"],
-            metrics=TrendMetrics(),
-            language=TrendLanguage(t["language"]),
-            category=NicheCategory(t["niche_guess"]) if t["niche_guess"] else None,
-            canonical_key=t["canonical_key"],
+        snapshots_result = await db.execute(
+            select(TrendSnapshot)
+            .where(TrendSnapshot.trend_item_id.in_([item.id for item in trend_items]))
+            .order_by(TrendSnapshot.trend_item_id, TrendSnapshot.captured_at.desc())
         )
-        candidates.append(candidate)
+        snapshots_by_item: dict[UUID, list[TrendSnapshot]] = {}
+        for snapshot in snapshots_result.scalars().all():
+            snapshots_by_item.setdefault(snapshot.trend_item_id, []).append(snapshot)
 
-    # Avaliar cada uma
+        candidates: list[TrendCandidateV1] = []
+        for item in trend_items:
+            snapshots = snapshots_by_item.get(item.id, [])
+            latest = snapshots[0] if snapshots else None
+            previous = snapshots[1] if len(snapshots) > 1 else None
+            metrics = TrendMetrics(
+                views=latest.views if latest else None,
+                likes=latest.likes if latest else None,
+                comments=latest.comments if latest else None,
+                shares=latest.shares if latest else None,
+            )
+            if (
+                latest and previous and latest.views is not None
+                and previous.views is not None and previous.views > 0
+                and latest.captured_at != previous.captured_at
+            ):
+                metrics.growth_rate = (latest.views - previous.views) / previous.views
+
+            missing = [
+                name for name in ("views", "likes", "comments", "shares")
+                if getattr(metrics, name) is None
+            ]
+            raw_data = dict(latest.raw_metrics_json) if latest else {}
+            raw_data.pop("previous_metrics", None)
+            if previous:
+                raw_data["previous_metrics"] = {
+                    "captured_at": previous.captured_at.isoformat(),
+                    "views": previous.views,
+                    "likes": previous.likes,
+                    "comments": previous.comments,
+                    "shares": previous.shares,
+                }
+            if latest:
+                raw_data["snapshot_id"] = str(latest.id)
+
+            candidates.append(TrendCandidateV1(
+                trace_id=uuid4(),
+                trend_id=item.id,
+                source=TrendSource(item.provider),
+                external_id=item.source_id,
+                title=item.title,
+                url=item.original_url,
+                observed_at=latest.captured_at if latest else item.discovered_at,
+                published_at=item.published_at,
+                metrics=metrics,
+                missing_metrics=missing,
+                language=TrendLanguage(item.language),
+                category=NicheCategory(item.niche_guess) if item.niche_guess else None,
+                raw_data=raw_data,
+                canonical_key=item.canonical_key,
+            ))
+
     analyst = TrendAnalyst()
-    assessments = []
-    for candidate in candidates:
-        assessment = await analyst.assess_trend(candidate)
-        assessments.append(assessment)
-
-    return assessments
+    return [await analyst.assess_trend(candidate) for candidate in candidates]

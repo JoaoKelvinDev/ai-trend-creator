@@ -351,6 +351,8 @@ class VideoProject(Base, UUIDMixin, TimestampMixin):
     )
     target_duration_s: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     video_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)  # SHA256
+    quality_passed: Mapped[bool | None] = mapped_column(nullable=True)
+    quality_report_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # Optimistic lock
 
     # Relationships
@@ -487,6 +489,7 @@ class Job(Base, UUIDMixin, TimestampMixin):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False, unique=True, index=True)
+    context_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     # Relationships
     project = relationship("VideoProject", back_populates="jobs")

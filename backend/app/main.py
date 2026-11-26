@@ -59,12 +59,20 @@ async def lifespan(app: FastAPI):
         if not settings.is_development:
             raise
 
+    scheduler = None
+    if settings.SCHEDULER_ENABLED:
+        from backend.app.workers.scheduler import daily_pipeline_scheduler
+        scheduler = daily_pipeline_scheduler
+        await scheduler.start()
+
     logger.info("Aplicação pronta", extra={"host": settings.APP_HOST, "port": settings.APP_PORT})
 
     yield
 
     # Shutdown
     logger.info("Encerrando aplicação...")
+    if scheduler:
+        await scheduler.shutdown()
     await close_redis()
     await close_db()
     logger.info("Aplicação encerrada")

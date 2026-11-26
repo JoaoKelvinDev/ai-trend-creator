@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import hashlib
+import json
 import logging
 import subprocess
 import time
@@ -127,6 +128,7 @@ class FFmpegRenderer:
         audio_path: Path,
         subtitle_path: Path | None = None,
         thumbnail_time_ms: int = 1000,
+        output_id: str | None = None,
     ) -> RenderResult:
         """
         Render final video from scenes, audio, and optional subtitles.
@@ -142,8 +144,8 @@ class FFmpegRenderer:
         """
         start_time = time.perf_counter()
 
-        # Generate unique output filename
-        file_id = uuid.uuid4().hex[:12]
+        # Um output_id estável permite retry sem criar artefatos duplicados.
+        file_id = output_id or uuid.uuid4().hex[:12]
         video_path = self._output_dir / f"render_{file_id}.mp4"
         thumbnail_path = self._output_dir / f"thumb_{file_id}.jpg"
         video_path_posix = video_path.as_posix()
@@ -302,13 +304,12 @@ class FFmpegRenderer:
                 img.save(thumbnail_path, "JPEG", quality=85)
 
     async def _probe_video(self, video_path: Path) -> dict[str, Any]:
-        """Probe video file for metadata using ffprobe."""
-        # Get video stream info - order: codec_name, width, height, r_frame_rate
+        """Return measured ffprobe metadata or raise; never invent QA evidence."""
         cmd = [
             "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,r_frame_rate,bit_rate:format=duration",
+            "-of", "json",
             video_path.as_posix(),
         ]
 
@@ -319,67 +320,41 @@ class FFmpegRenderer:
             cmd,
             self._project_root,
         )
+        if returncode != 0:
+            raise RuntimeError(f"ffprobe falhou (exit {returncode}): {stderr.strip()}")
 
-        video_info = {
-            "width": self._config.width,
-            "height": self._config.height,
-            "fps": float(self._config.preset.fps),
-            "video_codec": self._config.preset.video_codec,
-            "audio_codec": self._config.preset.audio_codec,
-            "duration_ms": self._config.target_duration_ms,
-        }
+        try:
+            probe = json.loads(stdout)
+            streams = probe["streams"]
+            video = next(stream for stream in streams if stream.get("codec_type") == "video")
+            duration_seconds = float(probe["format"]["duration"])
+            width = int(video["width"])
+            height = int(video["height"])
+            video_codec = str(video["codec_name"])
+        except (KeyError, TypeError, ValueError, StopIteration, json.JSONDecodeError) as exc:
+            raise RuntimeError("ffprobe retornou metadados de vídeo incompletos") from exc
 
-        if returncode == 0 and stdout:
-            lines = [l.strip() for l in stdout.strip().split("\n") if l.strip()]
-            # Expected order: codec_name, width, height, r_frame_rate
-            if len(lines) >= 4:
-                # Line 0: codec_name
-                if lines[0] in ("h264", "libx264", "hevc", "libx265", "mpeg4", "av1"):
-                    video_info["video_codec"] = lines[0]
-                # Line 1: width
-                if lines[1].isdigit():
-                    video_info["width"] = int(lines[1])
-                # Line 2: height
-                if lines[2].isdigit():
-                    video_info["height"] = int(lines[2])
-                # Line 3: r_frame_rate
-                if "/" in lines[3]:
-                    try:
-                        num, den = lines[3].split("/")
-                        video_info["fps"] = float(num) / float(den) if float(den) > 0 else video_info["fps"]
-                    except ValueError:
-                        pass
-
-        # Get duration and audio codec
-        cmd = [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration:stream=codec_name",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            video_path.as_posix(),
-        ]
-
-        returncode, stdout, stderr = await loop.run_in_executor(
-            self._executor,
-            self._run_ffprobe_sync,
-            cmd,
-            self._project_root,
+        frame_rate = str(video.get("r_frame_rate", "0/1"))
+        numerator, denominator = frame_rate.split("/", maxsplit=1)
+        fps = float(numerator) / float(denominator) if float(denominator) else 0.0
+        audio = next(
+            (stream for stream in streams if stream.get("codec_type") == "audio"),
+            None,
         )
+        audio_bitrate_kbps = None
+        if audio and audio.get("bit_rate"):
+            audio_bitrate_kbps = round(int(audio["bit_rate"]) / 1000)
 
-        if returncode == 0 and stdout:
-            lines = [l.strip() for l in stdout.strip().split("\n") if l.strip()]
-            # First line is duration
-            if lines:
-                try:
-                    video_info["duration_ms"] = int(float(lines[0]) * 1000)
-                except (ValueError, IndexError):
-                    pass
-            # Find audio codec (aac, mp3, etc.)
-            for line in lines:
-                if line in ("aac", "libfdk_aac", "mp3", "libmp3lame", "opus", "vorbis"):
-                    video_info["audio_codec"] = line
-                    break
-
-        return video_info
+        return {
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "video_codec": video_codec,
+            "audio_codec": audio.get("codec_name") if audio else None,
+            "duration_ms": round(duration_seconds * 1000),
+            "has_audio": audio is not None,
+            "audio_bitrate_kbps": audio_bitrate_kbps,
+        }
 
     async def health_check(self) -> bool:
         """Check if FFmpeg and ffprobe are available."""

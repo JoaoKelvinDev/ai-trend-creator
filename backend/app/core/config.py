@@ -35,6 +35,17 @@ class Settings(BaseSettings):
     APP_TIKTOK_DIRECT_POST_ENABLED: bool = Field(default=False, description="Post direto no TikTok habilitado")
     APP_LOCAL_VIDEO_DIFFUSION_ENABLED: bool = Field(default=False, description="Geração local de vídeo por difusão")
 
+    # Rotina diária local (não depende de Redis/Celery)
+    SCHEDULER_ENABLED: bool = Field(default=False, description="Scheduler local da rotina diária")
+    SCHEDULER_DAILY_HOUR: int = Field(default=6, ge=0, le=23, description="Hora civil da execução")
+    SCHEDULER_DAILY_MINUTE: int = Field(default=0, ge=0, le=59, description="Minuto civil da execução")
+    SCHEDULER_CATCH_UP: bool = Field(default=False, description="Executar rodada perdida ao retomar o processo")
+    SCHEDULER_MISFIRE_GRACE_SECONDS: int = Field(default=86400, ge=60, le=86400, description="Janela máxima de catch-up")
+    SCHEDULER_RECOVER_ON_STARTUP: bool = Field(default=True, description="Retomar candidatos interrompidos na inicialização")
+    SCHEDULER_STALE_JOB_MINUTES: int = Field(default=30, ge=1, le=1440, description="Tempo para considerar job running abandonado")
+    APPROVAL_WAIT_TIMEOUT_SECONDS: int = Field(default=3600, ge=1, le=86400, description="Timeout de espera por aprovação")
+    DAILY_MAX_CLUSTERS_TO_SCORE: int = Field(default=20, ge=1, le=100, description="Máximo de clusters avaliados por rodada")
+
     # ──────────────────────────────────────────────
     # Banco de Dados e Filas
     # ──────────────────────────────────────────────

@@ -4,23 +4,25 @@ import asyncio
 import hashlib
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from backend.app.core.config import get_settings
 from backend.app.providers.factory import get_provider_factory
 from backend.app.workflows.orchestrator import workflow_orchestrator
 from backend.app.db.session import get_db_context
 from backend.app.db.models import (
     VideoProject, ContentCandidate, TrendCluster, TrendItem,
     TrendSnapshot, Script, StoryboardScene, MediaAsset, Job, DailyQuota,
-    TrendClusterItem, CandidateStatusEnum
+    TrendClusterItem, CandidateStatusEnum, JobKindEnum, JobStatusEnum
 )
 from sqlalchemy import select
 from backend.app.domain.policies.states import VideoState
-from backend.app.domain.policies.quotas import quota_policy, timezone_policy, DailyQuotaUsage
+from backend.app.domain.policies.quotas import quota_policy, timezone_policy, DailyQuotaUsage, TimezonePolicy
+from backend.app.schemas.trends import TrendAssessmentV1
 from backend.app.schemas.trends import TrendCandidateV1, TrendSource, TrendMetrics, TrendLanguage, NicheCategory
 from backend.app.application.clustering import run_clustering_use_case
 from backend.app.agents.trend_analyst import assess_cluster_trends
@@ -51,12 +53,14 @@ class DiscoveryResult:
     clusters_created: int
     duration_ms: int
     errors: list[str]
+    source_calls: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class ScoringResult:
     candidates_created: int
     top_candidate_id: UUID | None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,15 @@ class ExportResult:
 @dataclass(frozen=True)
 class DailyPipelineResult:
     candidates_processed: int
+    local_date: str = ""
+    status: str = "COMPLETED"
+    candidates_created: int = 0
+    candidates_succeeded: int = 0
+    candidates_failed: int = 0
+    recovered_jobs: int = 0
+    duration_ms: int = 0
+    report_path: str | None = None
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -147,8 +160,21 @@ async def _run_discovery_async() -> DiscoveryResult:
     # Persistir trends (deduplicação simples por canonical_key)
     new_count = 0
     updated_count = 0
+    today = TimezonePolicy(get_settings().APP_TIMEZONE).today_local()
 
     async with get_db_context() as db:
+        quota = (await db.execute(
+            select(DailyQuota).where(DailyQuota.local_date == today)
+        )).scalar_one_or_none()
+        if quota is None:
+            quota = DailyQuota(local_date=today, source_calls_json={})
+            db.add(quota)
+            await db.flush()
+        source_calls = dict(quota.source_calls_json or {})
+        for source, calls in total_calls.items():
+            source_calls[source] = source_calls.get(source, 0) + calls
+        quota.source_calls_json = source_calls
+
         for trend in all_trends:
             # Verificar se já existe
             existing = await db.execute(
@@ -225,14 +251,8 @@ async def _run_discovery_async() -> DiscoveryResult:
         clusters_created=clusters_created,
         duration_ms=duration_ms,
         errors=all_errors,
+        source_calls=total_calls,
     )
-
-
-@dataclass(frozen=True)
-class ScoringResult:
-    candidates_created: int
-    top_candidate_id: UUID | None
-    error: str | None = None
 
 
 def score_trends_use_case(cluster_id: UUID) -> ScoringResult:
@@ -241,16 +261,40 @@ def score_trends_use_case(cluster_id: UUID) -> ScoringResult:
     return asyncio.run(_score_trends_async(cluster_id))
 
 
-async def _score_trends_async(cluster_id: UUID) -> ScoringResult:
-    # Verificar quota diária e buscar cluster
-    today = timezone_policy.today_local()
+async def _score_trends_async(
+    cluster_id: UUID,
+    assessment: TrendAssessmentV1 | None = None,
+) -> ScoringResult:
+    """Cria no máximo um candidato por cluster e consome quota atomicamente."""
+    today = TimezonePolicy(get_settings().APP_TIMEZONE).today_local()
+    if assessment is None:
+        assessments = await assess_cluster_trends(cluster_id)
+        if not assessments:
+            return ScoringResult(candidates_created=0, top_candidate_id=None, error="Nenhuma tendência no cluster")
+        assessment = max(assessments, key=lambda item: (item.score, item.confidence))
+
     async with get_db_context() as db:
-        result = await db.execute(
+        cluster = await db.get(TrendCluster, cluster_id)
+        if not cluster:
+            raise ValueError(f"Cluster {cluster_id} não encontrado")
+
+        existing = (await db.execute(
+            select(ContentCandidate)
+            .where(ContentCandidate.cluster_id == cluster_id)
+            .order_by(ContentCandidate.created_at.desc())
+        )).scalars().first()
+        if existing:
+            return ScoringResult(
+                candidates_created=0,
+                top_candidate_id=existing.id,
+                error="Cluster já possui candidato",
+            )
+
+        quota = (await db.execute(
             select(DailyQuota).where(DailyQuota.local_date == today)
-        )
-        quota = result.scalar_one_or_none()
-        if not quota:
-            quota = DailyQuota(local_date=today)
+        )).scalar_one_or_none()
+        if quota is None:
+            quota = DailyQuota(local_date=today, source_calls_json={})
             db.add(quota)
             await db.flush()
 
@@ -259,74 +303,31 @@ async def _score_trends_async(cluster_id: UUID) -> ScoringResult:
         if not can_create:
             return ScoringResult(candidates_created=0, top_candidate_id=None, error=error)
 
-        cluster = await db.get(TrendCluster, cluster_id)
-        if not cluster:
-            raise ValueError(f"Cluster {cluster_id} não encontrado")
-
-    # Avaliar tendências do cluster com TrendAnalyst
-    assessments = await assess_cluster_trends(cluster_id)
-    if not assessments:
-        return ScoringResult(candidates_created=0, top_candidate_id=None, error="Nenhuma tendência no cluster")
-
-    # Ordenar por score e pegar o melhor
-    assessments.sort(key=lambda a: a.score, reverse=True)
-    top_assessment = assessments[0]
-
-    # Criar candidato com o melhor assessment
-    async with get_db_context() as db:
         candidate = ContentCandidate(
             cluster_id=cluster_id,
-            score=top_assessment.score,
-            confidence=top_assessment.confidence,
-            rationale=top_assessment.rationale,
+            score=assessment.score,
+            confidence=assessment.confidence,
+            rationale=assessment.rationale,
             evidence_json={
-                "signals": {
-                    "growth": top_assessment.signals.growth,
-                    "niche_fit": top_assessment.signals.niche_fit,
-                    "engagement": top_assessment.signals.engagement,
-                    "recency": top_assessment.signals.recency,
-                    "production_feasibility": top_assessment.signals.production_feasibility,
-                },
-                "missing_signals": top_assessment.missing_signals,
-                "safety_flags": top_assessment.safety_flags,
-                "evidence_refs": top_assessment.evidence_refs,
-                "model_version": top_assessment.model_version,
+                "signals": assessment.signals.model_dump(mode="json"),
+                "missing_signals": assessment.missing_signals,
+                "safety_flags": assessment.safety_flags,
+                "evidence_refs": assessment.evidence_refs,
+                "model_version": assessment.model_version,
             },
             selected_for_date=today,
             status=CandidateStatusEnum.scored.value,
         )
         db.add(candidate)
         await db.flush()
-
-        # Atualizar quota
         quota.candidates_created += 1
-        quota_policy.record_candidate_created(usage)
-
         await db.commit()
-
         return ScoringResult(candidates_created=1, top_candidate_id=candidate.id)
 
 
 def generate_script_use_case(candidate_id: UUID) -> ScriptResult:
     """Gera plano de conteúdo e roteiro para um candidato (Etapa 3)."""
-    import asyncio
-    import sys
-
-    # Check if we're already in an event loop
-    try:
-        loop = asyncio.get_running_loop()
-        # We're in an async context - can't use asyncio.run()
-        # This should be called from async context directly using _generate_script_async
-        # For sync callers (CLI), we run in a new loop
-        if sys.platform == "win32":
-            # On Windows, use WindowsSelectorEventLoopPolicy for psycopg
-            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-        return asyncio.run(_generate_script_async(candidate_id))
-    except RuntimeError:
-        # No running loop - safe to use asyncio.run()
-        if sys.platform == "win32":
-            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-        return asyncio.run(_generate_script_async(candidate_id))
+    return asyncio.run(_generate_script_async(candidate_id))
 
 
 async def _generate_script_async(candidate_id: UUID) -> ScriptResult:
@@ -345,24 +346,37 @@ async def _generate_script_async(candidate_id: UUID) -> ScriptResult:
         existing_project = result.scalars().first()
 
         if existing_project:
-            # Usar próxima revisão
-            next_revision = existing_project.revision + 1
-            project = VideoProject(
-                candidate_id=candidate_id,
-                revision=next_revision,
-                state=VideoState.SELECTED.value,
-                target_duration_s=30,
-            )
+            # Retry da mesma produção reutiliza o projeto e o roteiro já persistido.
+            # Uma nova revisão só é criada após solicitação humana de revisão.
+            if getattr(existing_project.state, "value", existing_project.state) != VideoState.REVISION_REQUESTED.value:
+                existing_script = (await db.execute(
+                    select(Script)
+                    .where(Script.project_id == existing_project.id)
+                    .order_by(Script.created_at.desc())
+                )).scalars().first()
+                if existing_script:
+                    return ScriptResult(
+                        script_id=existing_script.id,
+                        project_id=existing_project.id,
+                    )
+                project = existing_project
+            else:
+                project = VideoProject(
+                    candidate_id=candidate_id,
+                    revision=existing_project.revision + 1,
+                    state=VideoState.SELECTED.value,
+                    target_duration_s=30,
+                )
         else:
-            # Criar primeira revisão
             project = VideoProject(
                 candidate_id=candidate_id,
                 revision=1,
                 state=VideoState.SELECTED.value,
                 target_duration_s=30,
             )
-        db.add(project)
-        await db.flush()
+        if project.id is None:
+            db.add(project)
+            await db.flush()
 
         # Buscar cluster para título da tendência
         cluster = await db.get(TrendCluster, candidate.cluster_id)
@@ -386,9 +400,7 @@ async def _generate_script_async(candidate_id: UUID) -> ScriptResult:
             model_version=evidence.get("model_version", "unknown"),
         )
 
-    # 1. Criar plano de conteúdo
-    plan = await create_content_plan_use_case(candidate_id)
-    # O use_case precisa do título real, vamos chamar o strategist direto
+    # 1. Criar plano de conteúdo com o título real do cluster.
     from backend.app.agents.content_strategist import ContentStrategist
     strategist = ContentStrategist()
     plan = await strategist.create_plan(
@@ -413,7 +425,7 @@ async def _generate_script_async(candidate_id: UUID) -> ScriptResult:
         # Salvar script
         script_model = Script(
             project_id=project.id,
-            revision=1,
+            revision=project.revision,
             outline_json={
                 "hook": plan.hook,
                 "angle": plan.angle,
@@ -597,8 +609,17 @@ async def _create_storyboard_async(project_id: UUID) -> StoryboardResult:
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
 
-        # Salvar cenas
+        # Salvar cenas uma única vez por projeto/revisão.
         from backend.app.db.models import StoryboardScene
+        existing_scenes = (await db.execute(
+            select(StoryboardScene).where(
+                StoryboardScene.project_id == project_id,
+                StoryboardScene.revision == project.revision,
+            )
+        )).scalars().all()
+        if existing_scenes:
+            return StoryboardResult(scenes_count=len(existing_scenes))
+
         for scene in storyboard.scenes:
             visual_kind_value = scene.visual_kind.value if hasattr(scene.visual_kind, 'value') else str(scene.visual_kind)
             scene_model = StoryboardScene(
@@ -659,6 +680,8 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
 
         # 1. Gerar imagens para cenas visuais
         for scene in scenes:
+            if scene.asset_id:
+                continue
             if scene.visual_kind in (VisualKind.LOCAL_AI_IMAGE, VisualKind.ORIGINAL_MOTION_GRAPHIC, VisualKind.TEXT_CARD):
                 from backend.app.providers.images.base import ImageSpec
                 spec = ImageSpec(
@@ -703,7 +726,7 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
                 assets_created += 1
 
         # 2. Gerar áudio de narração (Etapa 5 - Piper TTS)
-        if script_model and script_model.script_text:
+        if script_model and script_model.script_text and not project.audio_asset_id:
             # Usar todo o texto do script para narração
             speech_spec = SpeechSpec(
                 text=script_model.script_text,
@@ -753,7 +776,7 @@ async def _generate_assets_async(project_id: UUID) -> AssetsResult:
             project.audio_asset_id = audio_asset_id
 
         # 3. Gerar legendas (SRT/ASS) a partir dos segmentos de narração
-        if script_model:
+        if script_model and not project.subtitle_asset_id:
             # Reconstruir segmentos de narração do outline_json
             outline = script_model.outline_json or {}
             key_claims = outline.get("key_claims", [])
@@ -890,15 +913,54 @@ async def _render_video_async(project_id: UUID) -> RenderResult:
             audio_path=audio_path,
             subtitle_path=subtitle_path,
             thumbnail_time_ms=1000,
+            output_id=f"{project_id}_r{project.revision}",
         )
 
-        # Salvar resultado no banco
+        # Persistir os artefatos do próprio projeto; nunca escolher o arquivo
+        # mais recente de outro projeto durante retry ou execução paralela.
+        from backend.app.db.models import MediaAssetKind
         async with get_db_context() as db:
             project = await db.get(VideoProject, project_id)
-            if project:
-                project.video_hash = render_result.sha256
-                project.state = VideoState.RENDERING.value  # Será atualizado para QUALITY_CHECK no próximo passo
-                await db.commit()
+            if not project:
+                raise ValueError(f"Projeto {project_id} não encontrado após renderização")
+
+            artifact_specs = (
+                (MediaAssetKind.VIDEO_CLIP, render_result.video_path, "video/mp4", render_result.duration_ms),
+                (MediaAssetKind.THUMBNAIL, render_result.thumbnail_path, "image/jpeg", None),
+            )
+            for kind, path, mime, duration_ms in artifact_specs:
+                existing_asset = (await db.execute(
+                    select(MediaAsset).where(
+                        MediaAsset.owner_project_id == project_id,
+                        MediaAsset.kind == kind,
+                    )
+                )).scalars().first()
+                values = {
+                    "uri": str(path),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "mime": mime,
+                    "duration_ms": duration_ms,
+                    "provider": "ffmpeg",
+                    "model": "local-ffmpeg",
+                    "license_ref": "original",
+                }
+                if existing_asset:
+                    for key, value in values.items():
+                        setattr(existing_asset, key, value)
+                else:
+                    db.add(MediaAsset(
+                        owner_project_id=project_id,
+                        kind=kind,
+                        width=render_result.width,
+                        height=render_result.height,
+                        **values,
+                    ))
+
+            project.video_hash = render_result.sha256
+            project.quality_passed = None
+            project.quality_report_json = {}
+            project.state = VideoState.RENDERING.value
+            await db.commit()
 
         return RenderResult(
             video_path=str(render_result.video_path),
@@ -926,54 +988,130 @@ async def _quality_check_async(project_id: UUID) -> QualityResult:
         if not project.video_hash:
             raise ValueError("Vídeo não renderizado ainda (sem video_hash)")
 
-        # Buscar arquivo de vídeo pelo hash
-        from backend.app.db.models import MediaAsset
+        # Buscar somente o vídeo vinculado ao projeto e ao hash aprovado para QA.
+        from backend.app.db.models import MediaAsset, MediaAssetKind
         result = await db.execute(
             select(MediaAsset).where(
+                MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
-                MediaAsset.kind == "video",
+                MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
             )
         )
         video_asset = result.scalar_one_or_none()
-
         if not video_asset or not video_asset.uri:
-            # Tentar encontrar no diretório de exports
-            from backend.app.core.config import get_settings
-            exports_dir = Path(get_settings().LOCAL_STORAGE_ROOT) / "exports"
-            video_files = list(exports_dir.glob("render_*.mp4"))
-            if not video_files:
-                raise ValueError("Arquivo de vídeo renderizado não encontrado")
-            video_path = video_files[-1]  # Mais recente
-        else:
-            video_path = Path(video_asset.uri)
+            raise ValueError("Arquivo de vídeo renderizado não encontrado para este projeto")
+        video_path = Path(video_asset.uri)
+        if not video_path.is_file():
+            raise ValueError(f"Arquivo de vídeo não existe: {video_path}")
 
-        # Validar com ffprobe real
+        subtitle_path = None
+        if project.subtitle_asset_id:
+            subtitle_asset = await db.get(MediaAsset, project.subtitle_asset_id)
+            if subtitle_asset:
+                subtitle_path = str(subtitle_asset.uri)
+
+        # Validar com ffprobe real. Falhas de inspeção não são substituídas por
+        # metadados presumidos da configuração.
         renderer = FFmpegRenderer(config=RenderConfig())
-        video_info = await renderer._probe_video(video_path)
-        await renderer.close()
+        try:
+            video_info = await renderer._probe_video(video_path)
+        finally:
+            await renderer.close()
 
-        # Executar verificações de qualidade
         report = quality_policy.run_all_checks(
             width=video_info["width"],
             height=video_info["height"],
             duration_seconds=video_info["duration_ms"] / 1000.0,
             video_codec=video_info["video_codec"],
-            audio_codec=video_info["audio_codec"],
-            has_audio=True,  # Se chegou aqui, tem áudio
-            audio_bitrate_kbps=128,  # Padrão
-            file_size_bytes=video_path.stat().st_size if video_path.exists() else 0,
+            audio_codec=video_info["audio_codec"] or "none",
+            has_audio=video_info["has_audio"],
+            audio_bitrate_kbps=video_info.get("audio_bitrate_kbps"),
+            file_size_bytes=video_path.stat().st_size,
             ffprobe_ok=True,
             has_safe_margins=True,
-            subtitle_file=Path(project.subtitle_asset_id) if project.subtitle_asset_id else None,
+            subtitle_file=subtitle_path,
         )
 
-        project.state = VideoState.QUALITY_CHECK.value
+        project.quality_passed = report.passed
+        project.quality_report_json = {
+            "passed": report.passed,
+            "checks": [check.value for check in report.checks_performed],
+            "issues": [
+                {
+                    "check": issue.check.value,
+                    "severity": issue.severity.value,
+                    "message": issue.message,
+                    "expected": issue.expected,
+                    "actual": issue.actual,
+                }
+                for issue in report.issues
+            ],
+            "warnings": report.warnings,
+            "video_asset_id": str(video_asset.id),
+            "duration_ms": video_info["duration_ms"],
+            "width": video_info["width"],
+            "height": video_info["height"],
+        }
+        project.state = (
+            VideoState.QUALITY_CHECK.value if report.passed
+            else VideoState.FAILED_RETRYABLE.value
+        )
         await db.commit()
 
         return QualityResult(
             passed=report.passed,
             issues=[i.message for i in report.blocking_issues],
         )
+
+
+async def record_approval_decision(decision: Any) -> None:
+    """Persiste uma decisão humana de forma idempotente e vinculada ao hash."""
+    from backend.app.db.models import ApprovalDecision, ApprovalDecisionEnum, ApprovalRequest
+
+    if decision.action not in {"approve", "reject", "request_revision"}:
+        raise ValueError(f"Ação de aprovação inválida: {decision.action}")
+
+    async with get_db_context() as db:
+        approval = await db.get(ApprovalRequest, decision.approval_id)
+        if not approval:
+            raise ValueError(f"Solicitação de aprovação {decision.approval_id} não encontrada")
+        project = await db.get(VideoProject, approval.project_id)
+        if not project:
+            raise ValueError(f"Projeto {approval.project_id} não encontrado")
+        if (
+            approval.revision != project.revision
+            or approval.video_sha256 != project.video_hash
+        ):
+            approval.status = "invalidated"
+            await db.commit()
+            raise ValueError("A decisão não corresponde à revisão e ao hash atuais")
+
+        existing = (await db.execute(
+            select(ApprovalDecision).where(ApprovalDecision.approval_id == approval.id)
+        )).scalar_one_or_none()
+        if existing:
+            existing_action = getattr(existing.action, "value", existing.action)
+            if existing_action != decision.action:
+                raise ValueError("A solicitação já possui uma decisão diferente")
+        else:
+            db.add(ApprovalDecision(
+                approval_id=approval.id,
+                actor_id=decision.actor_id,
+                action=ApprovalDecisionEnum(decision.action),
+                feedback=decision.feedback,
+                decided_at=datetime.fromisoformat(decision.decided_at),
+            ))
+
+        states = {
+            "approve": ("approved", VideoState.APPROVED.value),
+            "reject": ("rejected", VideoState.REJECTED.value),
+            "request_revision": ("revision_requested", VideoState.REVISION_REQUESTED.value),
+        }
+        approval.status, target_state = states[decision.action]
+        current_state = getattr(project.state, "value", project.state)
+        if current_state != VideoState.READY_FOR_MANUAL_POST.value:
+            project.state = target_state
+        await db.commit()
 
 
 def request_approval_use_case(project_id: UUID) -> ApprovalResult:
@@ -983,9 +1121,6 @@ def request_approval_use_case(project_id: UUID) -> ApprovalResult:
 
 
 async def _request_approval_async(project_id: UUID) -> ApprovalResult:
-    factory = get_provider_factory()
-    approval_provider = factory.get_approval_provider()
-
     from backend.app.core.config import get_settings
     from backend.app.db.models import MediaAsset, MediaAssetKind
 
@@ -997,30 +1132,24 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
     title = "Vídeo"
     niche = "geral"
     sources_summary = ""
+    resolved_status = "pending"
 
     async with get_db_context() as db:
         project = await db.get(VideoProject, project_id)
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
 
-        # Buscar vídeo renderizado
-        exports_dir = Path(get_settings().LOCAL_STORAGE_ROOT) / "exports"
-
-        # Tentar encontrar via MediaAsset
         result = await db.execute(
             select(MediaAsset).where(
+                MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
                 MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
             )
         )
         video_asset = result.scalar_one_or_none()
-        if video_asset and video_asset.uri:
-            video_path = Path(video_asset.uri)
-        else:
-            # Fallback: buscar no diretório de exports
-            video_files = sorted(exports_dir.glob("render_*.mp4"), key=lambda p: p.stat().st_mtime)
-            if video_files:
-                video_path = video_files[-1]
+        if not video_asset or not video_asset.uri:
+            raise ValueError("Vídeo do projeto não encontrado para solicitar aprovação")
+        video_path = Path(video_asset.uri)
 
         # Buscar thumbnail
         result = await db.execute(
@@ -1032,10 +1161,6 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
         thumb_asset = result.scalar_one_or_none()
         if thumb_asset and thumb_asset.uri:
             thumbnail_path = Path(thumb_asset.uri)
-        else:
-            thumb_files = sorted(exports_dir.glob("thumb_*.jpg"), key=lambda p: p.stat().st_mtime)
-            if thumb_files:
-                thumbnail_path = thumb_files[-1]
 
         # Buscar script para legenda e título
         result = await db.execute(
@@ -1057,22 +1182,67 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
             if cluster.niche:
                 niche = cluster.niche.slug
 
-        # Criar solicitação de aprovação no banco
-        approval_id = uuid4()
+        if not project.video_hash or project.quality_passed is not True:
+            raise ValueError("Somente vídeos que passaram no QA podem ser enviados para aprovação")
+
         from backend.app.db.models import ApprovalRequest
-        approval = ApprovalRequest(
-            id=approval_id,
-            project_id=project_id,
-            revision=project.revision,
-            video_sha256=project.video_hash or "mock_hash",
-            status="pending",
-        )
-        db.add(approval)
-        project.state = VideoState.PENDING_APPROVAL.value
+        approval = (await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.project_id == project_id,
+                ApprovalRequest.revision == project.revision,
+            )
+        )).scalar_one_or_none()
+        if approval:
+            if approval.video_sha256 != project.video_hash:
+                raise ValueError("A aprovação existente pertence a outro hash de vídeo")
+            approval_id = approval.id
+            resolved_status = approval.status
+            if resolved_status not in {"pending", "approved", "rejected", "revision_requested"}:
+                raise ValueError(f"Estado de aprovação não suportado: {resolved_status}")
+            terminal_states = {
+                "approved": VideoState.APPROVED.value,
+                "rejected": VideoState.REJECTED.value,
+                "revision_requested": VideoState.REVISION_REQUESTED.value,
+            }
+            if resolved_status in terminal_states:
+                current_state = getattr(project.state, "value", project.state)
+                if current_state != VideoState.READY_FOR_MANUAL_POST.value:
+                    project.state = terminal_states[resolved_status]
+        else:
+            approval_id = uuid4()
+            approval = ApprovalRequest(
+                id=approval_id,
+                project_id=project_id,
+                revision=project.revision,
+                video_sha256=project.video_hash,
+                status="pending",
+            )
+            db.add(approval)
+        if resolved_status == "pending":
+            project.state = VideoState.PENDING_APPROVAL.value
         await db.commit()
 
+    if resolved_status != "pending":
+        if (
+            resolved_status == "approved"
+            and getattr(project.state, "value", project.state) != VideoState.READY_FOR_MANUAL_POST.value
+        ):
+            # A decisão já foi persistida; recuperar apenas a exportação perdida.
+            export_result = await _export_package_async(project_id)
+            if get_settings().TELEGRAM_ENABLED:
+                approval_provider = get_provider_factory().get_approval_provider()
+                if hasattr(approval_provider, "send_export_notification"):
+                    await approval_provider.send_export_notification(project_id, export_result.export_path)
+        return ApprovalResult(approval_id=approval_id)
+
     # ─── Enviar para aprovação ───
+    approval_provider = get_provider_factory().get_approval_provider()
     from backend.app.providers.approvals.base import ApprovalRequest as ApprovalReq
+    if getattr(approval_provider, "provider_name", "") == "mock":
+        raise RuntimeError(
+            "O MockApprovalProvider não pode aprovar automaticamente na rotina diária. "
+            "Configure Telegram ou retome a aprovação manualmente."
+        )
 
     sent = await approval_provider.send_for_approval(ApprovalReq(
         approval_id=approval_id,
@@ -1099,40 +1269,25 @@ async def _request_approval_async(project_id: UUID) -> ApprovalResult:
                 await db.commit()
         raise RuntimeError("Falha ao enviar para aprovação")
 
-    # ─── Aguardar decisão ───
-    decision = await approval_provider.wait_for_decision(approval_id, timeout_seconds=3600)
+    decision = await approval_provider.wait_for_decision(
+        approval_id,
+        timeout_seconds=get_settings().APPROVAL_WAIT_TIMEOUT_SECONDS,
+    )
 
-    async with get_db_context() as db:
-        project = await db.get(VideoProject, project_id)
-        if not project:
-            raise ValueError(f"Projeto {project_id} não encontrado")
+    if not decision or decision.action in {"timeout", "cancel"}:
+        # Continua pendente; nunca interpretar timeout/cancelamento como aceite.
+        return ApprovalResult(approval_id=approval_id)
 
-        if decision and decision.action == "approve":
-            project.state = VideoState.APPROVED.value
-            await db.commit()
+    await record_approval_decision(decision)
 
-            # ─── Etapa 7: Exportar pacote e notificar ───
-            try:
-                export_result = await _export_package_async(project_id)
-                # Enviar notificação de exportação via Telegram
-                if hasattr(approval_provider, 'send_export_notification'):
-                    await approval_provider.send_export_notification(project_id, export_result.export_path)
-                logger.info("Vídeo aprovado e exportado", extra={
-                    "project_id": str(project_id),
-                    "export_path": export_result.export_path,
-                })
-            except Exception as e:
-                logger.error("Erro ao exportar após aprovação", extra={
-                    "project_id": str(project_id),
-                    "error": str(e),
-                })
-
-        elif decision and decision.action == "reject":
-            project.state = VideoState.REJECTED.value
-        elif decision and decision.action == "request_revision":
-            project.state = VideoState.REVISION_REQUESTED.value
-
-        await db.commit()
+    if decision.action == "approve":
+        export_result = await _export_package_async(project_id)
+        if get_settings().TELEGRAM_ENABLED and hasattr(approval_provider, "send_export_notification"):
+            await approval_provider.send_export_notification(project_id, export_result.export_path)
+        logger.info("Vídeo aprovado e exportado", extra={
+            "project_id": str(project_id),
+            "export_path": export_result.export_path,
+        })
 
     return ApprovalResult(approval_id=approval_id)
 
@@ -1161,22 +1316,40 @@ async def _export_package_async(project_id: UUID) -> ExportResult:
         if not project:
             raise ValueError(f"Projeto {project_id} não encontrado")
 
-        # Buscar vídeo
-        exports_dir = Path(get_settings().LOCAL_STORAGE_ROOT) / "exports"
+        from backend.app.db.models import ApprovalRequest, PublicationJob, PublicationStatusEnum
+        existing_export = (await db.execute(
+            select(PublicationJob).where(
+                PublicationJob.project_id == project_id,
+                PublicationJob.revision == project.revision,
+                PublicationJob.destination == "tiktok",
+            )
+        )).scalar_one_or_none()
+        if existing_export and existing_export.status == PublicationStatusEnum.EXPORTED:
+            if existing_export.exported_path and Path(existing_export.exported_path).is_dir():
+                return ExportResult(export_path=existing_export.exported_path)
+
+        approval = (await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.project_id == project_id,
+                ApprovalRequest.revision == project.revision,
+                ApprovalRequest.video_sha256 == project.video_hash,
+                ApprovalRequest.status == "approved",
+            )
+        )).scalar_one_or_none()
+        if not approval or getattr(project.state, "value", project.state) != VideoState.APPROVED.value:
+            raise PermissionError("Exportação exige aprovação humana da revisão e do hash atuais")
 
         result = await db.execute(
             select(MediaAsset).where(
+                MediaAsset.owner_project_id == project_id,
                 MediaAsset.sha256 == project.video_hash,
                 MediaAsset.kind == MediaAssetKind.VIDEO_CLIP,
             )
         )
         video_asset = result.scalar_one_or_none()
-        if video_asset and video_asset.uri:
-            video_path = Path(video_asset.uri)
-        else:
-            video_files = sorted(exports_dir.glob("render_*.mp4"), key=lambda p: p.stat().st_mtime)
-            if video_files:
-                video_path = video_files[-1]
+        if not video_asset or not video_asset.uri:
+            raise ValueError("Vídeo do projeto não encontrado para exportação")
+        video_path = Path(video_asset.uri)
 
         # Buscar thumbnail
         result = await db.execute(
@@ -1188,10 +1361,6 @@ async def _export_package_async(project_id: UUID) -> ExportResult:
         thumb_asset = result.scalar_one_or_none()
         if thumb_asset and thumb_asset.uri:
             thumbnail_path = Path(thumb_asset.uri)
-        else:
-            thumb_files = sorted(exports_dir.glob("thumb_*.jpg"), key=lambda p: p.stat().st_mtime)
-            if thumb_files:
-                thumbnail_path = thumb_files[-1]
 
         # Buscar legenda do script
         result = await db.execute(
@@ -1233,22 +1402,33 @@ async def _export_package_async(project_id: UUID) -> ExportResult:
 
     if result.success:
         async with get_db_context() as db:
-            project = await db.get(VideoProject, project_id)
-            if project:
-                project.state = VideoState.READY_FOR_MANUAL_POST.value
-                await db.commit()
-
-            # Registrar job de publicação
-            from backend.app.db.models import PublicationJob
-            pub_job = PublicationJob(
-                project_id=project_id,
-                revision=project.revision,
-                destination="tiktok",
-                mode="assisted",
-                status="exported",
-                exported_path=result.export_path,
+            from backend.app.db.models import (
+                PublicationJob,
+                PublicationModeEnum,
+                PublicationStatusEnum,
             )
-            db.add(pub_job)
+            project = await db.get(VideoProject, project_id)
+            if not project:
+                raise ValueError(f"Projeto {project_id} não encontrado após exportação")
+
+            pub_job = (await db.execute(
+                select(PublicationJob).where(
+                    PublicationJob.project_id == project_id,
+                    PublicationJob.revision == project.revision,
+                    PublicationJob.destination == "tiktok",
+                )
+            )).scalar_one_or_none()
+            if not pub_job:
+                pub_job = PublicationJob(
+                    project_id=project_id,
+                    revision=project.revision,
+                    destination="tiktok",
+                    mode=PublicationModeEnum.ASSISTED,
+                )
+                db.add(pub_job)
+            pub_job.status = PublicationStatusEnum.EXPORTED
+            pub_job.exported_path = result.export_path
+            project.state = VideoState.READY_FOR_MANUAL_POST.value
             await db.commit()
 
         return ExportResult(export_path=result.export_path or "")
@@ -1262,18 +1442,383 @@ def run_daily_pipeline_use_case() -> DailyPipelineResult:
     return asyncio.run(_run_daily_pipeline_async())
 
 
-async def _run_daily_pipeline_async() -> DailyPipelineResult:
-    # 1. Descoberta
-    discovery_result = await _run_discovery_async()
-    logger.info("Descoberta diária concluída", extra={"trends_found": discovery_result.trends_found})
+async def _run_daily_pipeline_async(*, run_discovery: bool = True) -> DailyPipelineResult:
+    """Descobre, ranqueia e processa candidatos respeitando o limite do dia local."""
+    import json
+    import os
+    import tempfile
+    import time
+    from datetime import timedelta
 
-    # 2. Scoring e seleção (simplificado - processar top clusters)
-    # TODO: Implementar seleção real de até 2 candidatos
+    settings = get_settings()
+    timezone_policy = TimezonePolicy(settings.APP_TIMEZONE)
+    local_date = timezone_policy.today_local()
+    started = time.perf_counter()
+    root = Path(settings.LOCAL_STORAGE_ROOT)
+    report_dir = root / "reports"
+    report_path = report_dir / f"daily-{local_date.isoformat()}.json"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    daily_key = f"daily:{local_date.isoformat()}:pipeline"
+    recovery_cutoff = datetime.now(timezone.utc) - timedelta(
+        minutes=settings.SCHEDULER_STALE_JOB_MINUTES
+    )
 
-    # 3. Para cada candidato selecionado, executar pipeline
-    # TODO: Loop sobre candidatos
+    async with get_db_context() as db:
+        daily_job = (await db.execute(
+            select(Job).where(Job.idempotency_key == daily_key)
+        )).scalar_one_or_none()
+        if daily_job and getattr(daily_job.status, "value", daily_job.status) == "completed":
+            if report_path.is_file():
+                try:
+                    stored = json.loads(report_path.read_text(encoding="utf-8"))
+                    result_data = {
+                        key: stored[key]
+                        for key in (
+                            "candidates_processed", "local_date", "status", "candidates_created",
+                            "candidates_succeeded", "candidates_failed", "recovered_jobs",
+                            "duration_ms", "report_path", "errors",
+                        )
+                        if key in stored
+                    }
+                    return DailyPipelineResult(**result_data)
+                except (OSError, ValueError, TypeError):
+                    logger.warning("Relatório diário persistido inválido; refazendo coleta", extra={
+                        "local_date": local_date.isoformat(),
+                    })
+        if not daily_job:
+            daily_job = Job(
+                kind=JobKindEnum.DISCOVERY,
+                status=JobStatusEnum.PENDING,
+                idempotency_key=daily_key,
+                max_attempts=3,
+                context_json={},
+            )
+            db.add(daily_job)
+            await db.flush()
+        elif daily_job.attempts >= daily_job.max_attempts:
+            raise RuntimeError("Limite de tentativas da rotina diária atingido")
+        daily_job.status = JobStatusEnum.RUNNING
+        daily_job.attempts += 1
+        daily_job.started_at = datetime.now(timezone.utc)
+        daily_job.finished_at = None
+        await db.commit()
 
-    return DailyPipelineResult(candidates_processed=0)  # Mock
+    errors: list[str] = []
+    if run_discovery:
+        try:
+            discovery_result = await _run_discovery_async()
+            errors.extend(discovery_result.errors)
+            logger.info("Descoberta diária concluída", extra={
+                "trends_found": discovery_result.trends_found,
+                "local_date": local_date.isoformat(),
+            })
+        except Exception as exc:
+            logger.exception("Descoberta diária falhou")
+            errors.append(f"discovery: {type(exc).__name__}: {exc}")
+
+    # Recuperar jobs abandonados. Mantemos a etapa na chave de idempotência;
+    # os use cases retomam a partir do último artefato persistido.
+    recovered_jobs = 0
+    async with get_db_context() as db:
+        stale_jobs = (await db.execute(
+            select(Job).where(
+                Job.project_id.is_not(None),
+                Job.status == JobStatusEnum.RUNNING,
+                Job.started_at.is_not(None),
+                Job.started_at < recovery_cutoff,
+            )
+        )).scalars().all()
+        for job in stale_jobs:
+            job.status = "retrying"
+            job.error_type = "stale_job_recovered"
+            job.finished_at = None
+            recovered_jobs += 1
+        await db.commit()
+
+        quota = (await db.execute(
+            select(DailyQuota).where(DailyQuota.local_date == local_date)
+        )).scalar_one_or_none()
+        quota_count = quota.candidates_created if quota else 0
+        remaining = max(0, settings.APP_CANDIDATE_LIMIT_PER_DAY - quota_count)
+
+        # Retomar trabalhos existentes primeiro; eles já consumiram quota.
+        active_projects = (await db.execute(
+            select(VideoProject)
+            .join(ContentCandidate, VideoProject.candidate_id == ContentCandidate.id)
+            .where(
+                ContentCandidate.selected_for_date == local_date,
+                VideoProject.state.not_in([
+                    VideoState.READY_FOR_MANUAL_POST.value,
+                    VideoState.REJECTED.value,
+                    VideoState.FAILED_TERMINAL.value,
+                    VideoState.PUBLISHED.value,
+                    VideoState.MANUALLY_PUBLISHED.value,
+                    VideoState.REVISION_REQUESTED.value,
+                ]),
+            )
+            .order_by(ContentCandidate.score.desc(), ContentCandidate.created_at.asc())
+        )).scalars().all()
+        active_project_ids = [project.id for project in active_projects]
+
+        # Não considerar clusters que já tenham candidato, nem reavaliar sem limite.
+        candidate_clusters = select(ContentCandidate.cluster_id).distinct()
+        cluster_query = (
+            select(TrendCluster)
+            .where(~TrendCluster.id.in_(candidate_clusters))
+            .order_by(TrendCluster.created_at.desc())
+            .limit(settings.DAILY_MAX_CLUSTERS_TO_SCORE)
+        )
+        clusters = list((await db.execute(cluster_query)).scalars().all()) if remaining else []
+
+    candidate_ids: list[UUID] = []
+    candidate_errors: dict[str, str] = {}
+    for project_id in active_project_ids:
+        async with get_db_context() as db:
+            project = await db.get(VideoProject, project_id)
+            if project:
+                candidate_ids.append(project.candidate_id)
+
+    if remaining and clusters:
+        assessments: list[tuple[float, float, UUID, TrendAssessmentV1]] = []
+        for cluster in clusters:
+            try:
+                evaluated = await assess_cluster_trends(cluster.id)
+                if not evaluated:
+                    continue
+                best = max(evaluated, key=lambda item: (item.score, item.confidence))
+                assessments.append((best.score, best.confidence, cluster.id, best))
+            except Exception as exc:
+                errors.append(f"scoring {cluster.id}: {type(exc).__name__}: {exc}")
+
+        assessments.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, cluster_id, assessment in assessments[:remaining]:
+            try:
+                scoring = await _score_trends_async(cluster_id, assessment=assessment)
+                if scoring.candidates_created and scoring.top_candidate_id:
+                    candidate_ids.append(scoring.top_candidate_id)
+                elif scoring.error:
+                    errors.append(f"selection {cluster_id}: {scoring.error}")
+            except Exception as exc:
+                errors.append(f"selection {cluster_id}: {type(exc).__name__}: {exc}")
+
+    # Uma execução de pipeline por vez reduz pressão de CPU/FFmpeg e mantém
+    # o limite diário alinhado à quota do banco.
+    successes = 0
+    failures = 0
+    for candidate_id in candidate_ids[:settings.APP_CANDIDATE_LIMIT_PER_DAY]:
+        try:
+            async with get_db_context() as db:
+                project = (await db.execute(
+                    select(VideoProject)
+                    .where(VideoProject.candidate_id == candidate_id)
+                    .order_by(VideoProject.revision.desc())
+                )).scalars().first()
+            if not project:
+                script_result = await _generate_script_async(candidate_id)
+                project_id = script_result.project_id
+            else:
+                project_id = project.id
+
+            async with get_db_context() as db:
+                project = await db.get(VideoProject, project_id)
+                if not project:
+                    raise ValueError(f"Projeto {project_id} não encontrado")
+                project_state = getattr(project.state, "value", project.state)
+                has_script = (await db.execute(
+                    select(Script.id).where(
+                        Script.project_id == project_id,
+                        Script.revision == project.revision,
+                    )
+                )).scalar_one_or_none()
+                has_scenes = (await db.execute(
+                    select(StoryboardScene.id).where(
+                        StoryboardScene.project_id == project_id,
+                        StoryboardScene.revision == project.revision,
+                    ).limit(1)
+                )).scalar_one_or_none()
+                project_revision = project.revision
+                candidate_id = project.candidate_id
+
+            if project_state not in {
+                VideoState.PENDING_APPROVAL.value,
+                VideoState.APPROVED.value,
+                VideoState.READY_FOR_MANUAL_POST.value,
+                VideoState.REJECTED.value,
+                VideoState.REVISION_REQUESTED.value,
+            }:
+                if await _ensure_pipeline_job(project_id, project_revision, "scripting"):
+                    if not has_script:
+                        await _generate_script_async(candidate_id)
+                    await _complete_pipeline_job(project_id, project_revision, "scripting")
+
+                if await _ensure_pipeline_job(project_id, project_revision, "storyboarding"):
+                    if not has_scenes:
+                        await _create_storyboard_async(project_id)
+                    await _complete_pipeline_job(project_id, project_revision, "storyboarding")
+
+                if await _ensure_pipeline_job(project_id, project_revision, "asset_generation"):
+                    await _generate_assets_async(project_id)
+                    await _complete_pipeline_job(project_id, project_revision, "asset_generation")
+
+            if project_state not in {
+                VideoState.PENDING_APPROVAL.value,
+                VideoState.APPROVED.value,
+                VideoState.READY_FOR_MANUAL_POST.value,
+                VideoState.REJECTED.value,
+            }:
+                if await _ensure_pipeline_job(project_id, project_revision, "rendering"):
+                    async with get_db_context() as db:
+                        project = await db.get(VideoProject, project_id)
+                        current_hash = project.video_hash if project else None
+                        current_state = getattr(project.state, "value", project.state) if project else None
+                    if not current_hash or current_state in {
+                        VideoState.GENERATING_ASSETS.value,
+                        VideoState.STORYBOARDED.value,
+                        VideoState.REVISION_REQUESTED.value,
+                    }:
+                        await _render_video_async(project_id)
+                    await _complete_pipeline_job(project_id, project_revision, "rendering")
+
+                if await _ensure_pipeline_job(project_id, project_revision, "quality_check"):
+                    async with get_db_context() as db:
+                        project = await db.get(VideoProject, project_id)
+                        qa_passed = project.quality_passed if project else False
+                    if qa_passed is not True:
+                        quality = await _quality_check_async(project_id)
+                        if not quality.passed:
+                            raise RuntimeError("QA reprovado: " + "; ".join(quality.issues))
+                    await _complete_pipeline_job(project_id, project_revision, "quality_check")
+
+            async with get_db_context() as db:
+                project = await db.get(VideoProject, project_id)
+                project_state = getattr(project.state, "value", project.state) if project else None
+            if project_state in {
+                VideoState.QUALITY_CHECK.value,
+                VideoState.PENDING_APPROVAL.value,
+                VideoState.APPROVED.value,
+            }:
+                if await _ensure_pipeline_job(project_id, project_revision, "telegram_notify"):
+                    await _request_approval_async(project_id)
+                    await _complete_pipeline_job(project_id, project_revision, "telegram_notify")
+            successes += 1
+        except Exception as exc:
+            failures += 1
+            candidate_errors[str(candidate_id)] = f"{type(exc).__name__}: {exc}"
+            errors.append(f"candidate {candidate_id}: {type(exc).__name__}: {exc}")
+            logger.exception("Falha no pipeline de candidato", extra={"candidate_id": str(candidate_id)})
+
+    async with get_db_context() as db:
+        daily_job = (await db.execute(
+            select(Job).where(Job.idempotency_key == daily_key)
+        )).scalar_one_or_none()
+        if daily_job:
+            daily_job.status = (
+                JobStatusEnum.COMPLETED if failures == 0 else JobStatusEnum.FAILED
+            )
+            daily_job.finished_at = datetime.now(timezone.utc)
+            daily_job.error_type = "candidate_failures" if failures else None
+
+        quota = (await db.execute(
+            select(DailyQuota).where(DailyQuota.local_date == local_date)
+        )).scalar_one_or_none()
+        candidates_created = quota.candidates_created if quota else 0
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    created_this_run = max(0, candidates_created - quota_count)
+    result = DailyPipelineResult(
+        candidates_processed=len(candidate_ids),
+        local_date=local_date.isoformat(),
+        status="COMPLETED" if failures == 0 else "PARTIAL_FAILURE",
+        candidates_created=created_this_run,
+        candidates_succeeded=successes,
+        candidates_failed=failures,
+        recovered_jobs=recovered_jobs,
+        duration_ms=duration_ms,
+        report_path=str(report_path),
+        errors=errors,
+    )
+    payload = {
+        "candidates_processed": result.candidates_processed,
+        "local_date": result.local_date,
+        "status": result.status,
+        "candidates_created": result.candidates_created,
+        "candidates_succeeded": result.candidates_succeeded,
+        "candidates_failed": result.candidates_failed,
+        "recovered_jobs": result.recovered_jobs,
+        "duration_ms": result.duration_ms,
+        "report_path": result.report_path,
+        "errors": result.errors,
+        "discovery_errors": errors[:],
+        "candidate_errors": candidate_errors,
+        "candidate_ids": [str(item) for item in candidate_ids],
+        "fixture_mode": settings.APP_ENV in {"test", "testing"},
+    }
+    fd, temporary_path = tempfile.mkstemp(prefix=f"daily-{local_date}-", suffix=".tmp", dir=report_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as report_file:
+            json.dump(payload, report_file, ensure_ascii=False, indent=2)
+            report_file.flush()
+            os.fsync(report_file.fileno())
+        os.replace(temporary_path, report_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+    async with get_db_context() as db:
+        daily_job = (await db.execute(
+            select(Job).where(Job.idempotency_key == daily_key)
+        )).scalar_one_or_none()
+        if daily_job:
+            daily_job.context_json = payload
+            await db.commit()
+
+    return result
+
+
+async def _ensure_pipeline_job(project_id: UUID, revision: int, kind: str) -> bool:
+    from backend.app.db.models import JobKindEnum
+    from backend.app.db import session as db_session_module
+
+    idempotency_key = f"project:{project_id}:r{revision}:{kind}"
+    async with db_session_module.get_db_context() as db:
+        job = (await db.execute(
+            select(Job).where(Job.idempotency_key == idempotency_key)
+        )).scalar_one_or_none()
+        if job and getattr(job.status, "value", job.status).lower() == "completed":
+            return False
+        if not job:
+            job = Job(
+                kind=JobKindEnum(kind),
+                project_id=project_id,
+                status=JobStatusEnum.PENDING,
+                idempotency_key=idempotency_key,
+                context_json={"project_id": str(project_id), "revision": revision, "step": kind},
+            )
+            db.add(job)
+            await db.flush()
+        elif job.attempts >= job.max_attempts:
+            raise RuntimeError(f"Limite de tentativas atingido na etapa {kind} do projeto {project_id}")
+        job.status = JobStatusEnum.RUNNING
+        job.started_at = datetime.now(timezone.utc)
+        job.finished_at = None
+        job.attempts += 1
+        await db.commit()
+        return True
+
+
+async def _complete_pipeline_job(project_id: UUID, revision: int, kind: str) -> None:
+    from backend.app.db import session as db_session_module
+
+    idempotency_key = f"project:{project_id}:r{revision}:{kind}"
+    async with db_session_module.get_db_context() as db:
+        job = (await db.execute(
+            select(Job).where(Job.idempotency_key == idempotency_key)
+        )).scalar_one_or_none()
+        if job:
+            job.status = JobStatusEnum.COMPLETED
+            job.finished_at = datetime.now(timezone.utc)
+            job.error_type = None
+            await db.commit()
 
 
 def cleanup_assets_use_case() -> CleanupResult:

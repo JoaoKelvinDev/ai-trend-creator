@@ -90,8 +90,9 @@ class ProviderFactory:
         if self._settings.YOUTUBE_ENABLED and self._settings.YOUTUBE_API_KEY:
             providers.append(self.get_discovery_provider("youtube"))
 
-        # Sempre ter mock como fallback para testes
-        if not providers:
+        # Fixtures só são permitidas quando o ambiente de teste é explícito.
+        # Em desenvolvimento/produção, ausência de fontes resulta em NO_CANDIDATES.
+        if not providers and self._settings.APP_ENV in {"test", "testing"}:
             providers.append(self.get_discovery_provider("mock"))
 
         return providers
@@ -206,8 +207,13 @@ class ProviderFactory:
         elif provider_type == "auto":
             if self._settings.TELEGRAM_ENABLED:
                 provider = TelegramApprovalProvider(settings=self._settings)
-            else:
+            elif self._settings.APP_ENV in {"test", "testing"}:
                 provider = MockApprovalProvider()
+            else:
+                raise RuntimeError(
+                    "Aprovação humana indisponível: configure o Telegram. "
+                    "O mock de aprovação só é permitido em ambiente de teste."
+                )
         else:
             raise ValueError(f"Tipo de approval provider desconhecido: {provider_type}")
 

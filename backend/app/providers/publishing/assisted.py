@@ -37,9 +37,8 @@ class AssistedPublisher(Publisher):
     async def prepare_package(self, package: PublicationPackage) -> PublicationResult:
         """Cria pasta de exportação com tudo necessário para publicação manual."""
         try:
-            # Criar diretório de exportação com timestamp
-            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            export_dir = self._export_root / f"tiktok_{package.project_id}_{package.revision}_{timestamp}"
+            # Destino determinístico: retry do mesmo projeto/revisão reutiliza o pacote.
+            export_dir = self._export_root / f"tiktok_{package.project_id}_{package.revision}"
             export_dir.mkdir(parents=True, exist_ok=True)
 
             # Copiar vídeo

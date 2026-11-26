@@ -144,6 +144,19 @@ class TelegramApprovalProvider(ApprovalProvider):
             decided_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
         )
 
+        # Persistir antes de confirmar o callback: se o processo cair depois
+        # desta resposta, a rotina poderá recuperar a decisão e a exportação.
+        from backend.app.application.use_cases import record_approval_decision
+        try:
+            await record_approval_decision(decision)
+        except Exception as exc:
+            logger.exception("Falha ao persistir decisão Telegram", extra={
+                "approval_id": str(approval_id),
+                "error": str(exc),
+            })
+            await callback.answer("❌ Não foi possível registrar; tente novamente", show_alert=True)
+            return
+
         pending.decision = decision
         pending.event.set()
 
@@ -245,6 +258,10 @@ class TelegramApprovalProvider(ApprovalProvider):
         """Envia vídeo para aprovação no Telegram."""
         if not self._started:
             await self.start()
+
+        existing = self._pending.get(request.approval_id)
+        if existing and existing.decision is None:
+            return True
 
         # Verificar arquivos
         if not request.video_path.exists():

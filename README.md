@@ -136,7 +136,28 @@ TELEGRAM_ALLOWED_USER_IDS=
 TELEGRAM_ALLOWED_CHAT_IDS=
 TELEGRAM_POLLING_ENABLED=true
 TIKTOK_PUBLISH_MODE=assisted
+
+# Scheduler local da Etapa 8 (opcional; desligado por padrão)
+SCHEDULER_ENABLED=false
+SCHEDULER_DAILY_HOUR=6
+SCHEDULER_DAILY_MINUTE=0
+SCHEDULER_CATCH_UP=false
+SCHEDULER_MISFIRE_GRACE_SECONDS=86400
+SCHEDULER_RECOVER_ON_STARTUP=true
+SCHEDULER_STALE_JOB_MINUTES=30
+APPROVAL_WAIT_TIMEOUT_SECONDS=3600
+DAILY_MAX_CLUSTERS_TO_SCORE=20
 ```
+
+## Rotina diária (Etapa 8)
+
+A rotina pode ser executada manualmente com `python scripts/run_daily_pipeline.py`.
+O scheduler local integrado à API permanece desligado por padrão. Para habilitá-lo,
+configure `SCHEDULER_ENABLED=true`; horário e fuso usam `APP_TIMEZONE`. O catch-up
+é opcional e limitado por `SCHEDULER_MISFIRE_GRACE_SECONDS`. Jobs e relatórios são
+persistidos localmente, e aprovação humana continua obrigatória. O modo de testes
+pode usar providers mock; em execução normal a ausência de Telegram não gera
+aprovação automática. Relatórios ficam em `data/reports/daily-YYYY-MM-DD.json`.
 
 ## 🧪 Testes
 

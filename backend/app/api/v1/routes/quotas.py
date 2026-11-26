@@ -1,11 +1,14 @@
 """Rotas para uso de quotas diárias."""
 
 from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import get_settings
+from backend.app.db.models import DailyQuota
 from backend.app.db.session import get_db_session
 from backend.app.schemas.base import BaseSchema
-from backend.app.domain.policies.quotas import quota_policy, timezone_policy
+from backend.app.domain.policies.quotas import DailyQuotaUsage, QuotaPolicy, TimezonePolicy
 
 router = APIRouter(prefix="/quotas", tags=["quotas"])
 
@@ -24,13 +27,21 @@ async def get_quota_usage(
     db: AsyncSession = Depends(get_db_session),
 ) -> QuotaUsageResponse:
     """Retorna uso de quota do dia atual (fuso local)."""
-    # TODO: Implementar consulta real ao banco (tabela daily_quotas)
-    today = timezone_policy.today_local()
-    # Placeholder - implementar na Etapa 1/2
+    settings = get_settings()
+    today = TimezonePolicy(settings.APP_TIMEZONE).today_local()
+    quota = (await db.execute(
+        select(DailyQuota).where(DailyQuota.local_date == today)
+    )).scalar_one_or_none()
+    usage = DailyQuotaUsage(
+        local_date=today,
+        candidates_created=quota.candidates_created if quota else 0,
+        regenerations_used={},
+    )
+    policy = QuotaPolicy()
     return QuotaUsageResponse(
         local_date=today.isoformat(),
-        candidates_created=0,
-        candidates_remaining=quota_policy.limits.daily_candidates,
-        limit=quota_policy.limits.daily_candidates,
-        regenerations={},
+        candidates_created=usage.candidates_created,
+        candidates_remaining=policy.get_remaining_candidates(usage),
+        limit=policy.limits.daily_candidates,
+        regenerations=usage.regenerations_used,
     )
